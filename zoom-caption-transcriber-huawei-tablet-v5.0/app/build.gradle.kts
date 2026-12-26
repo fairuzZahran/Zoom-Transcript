@@ -11,8 +11,8 @@ android {
         applicationId = "id.zoomtranscriber.huawei"
         minSdk = 26 // Kompatibel penuh dengan HarmonyOS 2/3/4 & EMUI di seluruh seri Huawei MatePad
         targetSdk = 34
-        versionCode = 50
-        versionName = "5.0.0-HuaweiTablet"
+        versionCode = 51
+        versionName = "5.1.0-Android"
     }
 
     buildTypes {
@@ -47,4 +47,7 @@ dependencies {
     // On-Device Bundled Text Recognition (100% berjalan di dalam APK, TIDAK butuh Google Play Services / GMS,
     // sehingga berjalan mulus di semua Tablet Huawei MatePad HarmonyOS / EMUI!)
     implementation("com.google.mlkit:text-recognition:16.0.0")
+
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20231013")
 }

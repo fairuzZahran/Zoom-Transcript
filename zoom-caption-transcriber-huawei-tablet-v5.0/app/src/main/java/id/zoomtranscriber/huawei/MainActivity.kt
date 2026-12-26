@@ -1,11 +1,14 @@
 package id.zoomtranscriber.huawei
 
+import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
@@ -16,26 +19,49 @@ import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.Editable
+import android.text.TextUtils
 import android.text.TextWatcher
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.widget.*
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.HorizontalScrollView
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.Spinner
+import android.widget.TextView
+import android.widget.Toast
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import androidx.recyclerview.widget.DiffUtil
+import androidx.recyclerview.widget.LinearLayoutManager
+import androidx.recyclerview.widget.ListAdapter
+import androidx.recyclerview.widget.RecyclerView
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.OutputStreamWriter
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 /**
- * Antarmuka Utama Tablet Huawei (Dual-Pane Studio — Persis `ZoomTranscriberDesktopApp` v5.0):
- * - Kolom Kiri: Sidebar Riwayat Sesi Meeting (`caption_history.db`), Pencarian Lintas Sesi, Buat/Ubah/Hapus Sesi.
- * - Kolom Kanan:
- *   1. Kartu Monitor Tempat Caption Live + Pratinjau Ketajaman Hitam-Putih + Tombol Bidik Langsung 1x Sentuh.
- *   2. Statistik Sesi Aktif (Jumlah Item Caption, Jumlah Pembicara, Total Kata).
- *   3. Baris Pencarian di Sesi Ini + Filter Pembicara + Ubah Nama Pembicara Massal.
- *   4. Daftar Item Caption Real-Time (Ketuk 2x / Tekan Lama untuk Salin Item).
- *   5. Footer Tombol Ekspor: Salin Transkrip, Simpan Markdown (.MD), Simpan Teks (.TXT), Kosongkan Sesi.
+ * Antarmuka Utama Responsif untuk HP Android (Portrait Tab) & Tablet Huawei (Landscape Dual-Pane):
+ * - Menggunakan `RecyclerView` + `ListAdapter` (`DiffUtil`) dan smart auto-scroll.
+ * - Seluruh operasi SQLite berjalan asinkron di background (`Dispatchers.IO` / executor) agar UI selalu mulus.
+ * - Reuse `MediaProjection` aktif tanpa dialog berulang & tanpa race condition frame pertama.
+ * - Menampilkan status nyata per engine (Accessibility, OCR Layar, Local Bridge).
  */
 class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
 
@@ -43,13 +69,28 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         private const val REQ_MEDIA_PROJECTION = 1001
         private const val REQ_EXPORT_MD = 2001
         private const val REQ_EXPORT_TXT = 2002
+        private const val REQ_POST_NOTIFICATIONS = 3001
+        private const val WIDE_LAYOUT_MIN_DP = 700
+        private const val EXTRA_TRIGGER_PICKER = "EXTRA_TRIGGER_PICKER"
+        private val WHITESPACE_REGEX = Regex("\\s+")
     }
+
+    private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var historySearchJob: Job? = null
+
+    private lateinit var headerContainer: LinearLayout
+    private lateinit var headerControlsRow: LinearLayout
+    private lateinit var mobileTabBar: LinearLayout
+    private lateinit var btnTabLive: Button
+    private lateinit var btnTabHistory: Button
+    private lateinit var sidebarContainer: LinearLayout
+    private lateinit var mainColumnContainer: LinearLayout
 
     private lateinit var lblEngineSub: TextView
     private lateinit var btnRecordToggle: Button
     private lateinit var chkFloatingOverlay: CheckBox
     private lateinit var edtHistorySearch: EditText
-    private lateinit var historyListView: ListView
+    private lateinit var historyRecyclerView: RecyclerView
     private lateinit var lblMonStatus: TextView
     private lateinit var lblRectInfo: TextView
     private lateinit var imgLiveThumb: ImageView
@@ -58,28 +99,60 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
     private lateinit var lblStatsSummary: TextView
     private lateinit var edtItemSearch: EditText
     private lateinit var spinnerSpeaker: Spinner
-    private lateinit var itemsListView: ListView
+    private lateinit var itemsRecyclerView: RecyclerView
+    private lateinit var itemsLayoutManager: LinearLayoutManager
+    private lateinit var emptyItemsHint: TextView
 
-    private var sessionRecords: List<SessionRecord> = emptyList()
-    private var displayedItems: List<CaptionItem> = emptyList()
+    private lateinit var sessionAdapter: SessionListAdapter
+    private lateinit var captionAdapter: CaptionListAdapter
+
     private var selectedSpeakerFilter: String = "Semua Pembicara"
+    private var lastSpeakerOptions: List<String> = emptyList()
+    private var isUpdatingSpinner = false
+    private var isUpdatingOverlayCheckbox = false
+
+    private var activeMobileTabIsHistory = false
     private var floatingMiniWindow: FloatingMiniWindow? = null
-    private var pendingPickerAfterProjection = false
+    private var pendingProjectionAction: String = ScreenCaptureOcrService.ACTION_OPEN_PICKER
+
+    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun isWideLayout(): Boolean = resources.configuration.screenWidthDp >= WIDE_LAYOUT_MIN_DP
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        TranscriptRepository.init(this)
-        floatingMiniWindow = FloatingMiniWindow(this) {
-            triggerDirectClickPicker()
-        }
 
-        setContentView(buildTabletStudioUi())
+        floatingMiniWindow = FloatingMiniWindow(
+            context = this,
+            onTriggerPicker = { triggerPickerFromFloatingWindow() },
+            onDismissed = {
+                runOnUiThread {
+                    isUpdatingOverlayCheckbox = true
+                    chkFloatingOverlay.isChecked = false
+                    isUpdatingOverlayCheckbox = false
+                }
+            }
+        )
+
+        setContentView(buildResponsiveStudioUi())
+        applyResponsiveLayout()
+        syncRecordingToggleUi()
         TranscriptRepository.addListener(this)
 
-        refreshHistorySidebar()
-        refreshItemsView()
+        requestNotificationPermissionIfNeeded()
+        updateEngineStatusLabel()
 
-        // Jalankan layanan foreground agar Local Bridge (127.0.0.1:18765) langsung aktif
+        // Inisialisasi SQLite sepenuhnya di background thread agar Main Thread bebas I/O
+        uiScope.launch {
+            withContext(Dispatchers.IO) {
+                TranscriptRepository.init(applicationContext)
+            }
+            lblActiveSessionTitle.text = "📌 ${TranscriptRepository.currentSessionTitle}"
+            lblRectInfo.text = formatRectLabel(TranscriptRepository.captureRect)
+            refreshHistorySidebar()
+            refreshItemsView(forceScrollToBottom = true)
+        }
+
+        // Jalankan layanan foreground (tipe dataSync) agar Local Bridge langsung aktif tanpa crash Android 14
         val svcIntent = Intent(this, ScreenCaptureOcrService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(svcIntent)
@@ -88,15 +161,52 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent?.getBooleanExtra(EXTRA_TRIGGER_PICKER, false) == true) {
+            triggerDirectClickPicker()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        syncRecordingToggleUi()
+        updateEngineStatusLabel()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        applyResponsiveLayout()
+    }
+
     override fun onDestroy() {
         TranscriptRepository.removeListener(this)
+        floatingMiniWindow?.hide(notifyDismiss = false)
+        imgLiveThumb.setImageDrawable(null)
+        uiScope.cancel()
         super.onDestroy()
     }
 
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_POST_NOTIFICATIONS
+                )
+            }
+        }
+    }
+
     // =========================================================================
-    // PEMBANGUN UI TABLET DUAL-PANE (IDENTIK DENGAN DESKTOP v5.0)
+    // PEMBANGUN UI RESPONSIF (HP ANDROID PORTRAIT & TABLET DUAL-PANE LANDSCAPE)
     // =========================================================================
-    private fun buildTabletStudioUi(): View {
+    private fun buildResponsiveStudioUi(): View {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#090D16"))
@@ -107,81 +217,134 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
 
         // ── HEADER ATAS ──
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
+        headerContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#111827"))
-            setPadding(28, 18, 28, 18)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
+        }
+
+        val headerTitleRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
         val badgeIcon = TextView(this).apply {
             text = "🎙️"
-            textSize = 20f
-            setPadding(18, 10, 18, 10)
-            background = roundedBg("#4F46E5", 14f)
+            textSize = 18f
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            background = roundedBg("#4F46E5", dp(10).toFloat())
         }
-        header.addView(badgeIcon)
+        headerTitleRow.addView(badgeIcon)
 
         val titleWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(20, 0, 20, 0)
+            setPadding(dp(10), 0, dp(8), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         val mainTitle = TextView(this).apply {
-            text = "Zoom Caption Transcriber v5.0 — Huawei Tablet Edition"
+            text = "Zoom Caption Transcriber v5.1"
             setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 16f
+            textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
         }
         lblEngineSub = TextView(this).apply {
-            text = "🟢 Multi-Engine Aktif (Direct UI Accessibility + In-Memory OCR 0.35s + Web Bridge)"
+            text = "Memeriksa status engine..."
             setTextColor(Color.parseColor("#34D399"))
             textSize = 11f
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
         }
         titleWrap.addView(mainTitle)
         titleWrap.addView(lblEngineSub)
-        header.addView(titleWrap)
+        headerTitleRow.addView(titleWrap)
+
+        headerControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(8) }
+        }
 
         chkFloatingOverlay = CheckBox(this).apply {
             text = "📌 Jendela Mengambang"
             setTextColor(Color.parseColor("#CBD5E1"))
             textSize = 12f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnCheckedChangeListener { _, isChecked ->
+                if (isUpdatingOverlayCheckbox) return@setOnCheckedChangeListener
                 if (isChecked) {
                     if (!Settings.canDrawOverlays(this@MainActivity)) {
-                        chkFloatingOverlay.isChecked = false
+                        isUpdatingOverlayCheckbox = true
+                        isCheckedStateFix(false)
+                        isUpdatingOverlayCheckbox = false
                         requestOverlayPermission()
                     } else {
                         floatingMiniWindow?.show()
                     }
                 } else {
-                    floatingMiniWindow?.hide()
+                    floatingMiniWindow?.hide(notifyDismiss = false)
                 }
             }
         }
-        header.addView(chkFloatingOverlay)
 
-        btnRecordToggle = Button(this).apply {
-            text = "⏸ Jeda Perekaman"
-            setTextColor(Color.parseColor("#052E16"))
-            textSize = 12f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#10B981", 12f)
-            setPadding(26, 12, 26, 12)
+        btnRecordToggle = createStyledButton(
+            label = "⏸ Jeda Rekam",
+            bgHex = "#10B981",
+            textHex = "#052E16",
+            bold = true
+        ).apply {
             setOnClickListener { toggleRecording() }
         }
-        val recLp = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = 18 }
-        header.addView(btnRecordToggle, recLp)
 
-        root.addView(header)
+        headerControlsRow.addView(chkFloatingOverlay)
+        headerControlsRow.addView(
+            btnRecordToggle,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(8) }
+        )
 
-        // ── BODY UTAMA (DUAL-PANE LANDSCAPE TABLET) ──
+        headerContainer.addView(headerTitleRow)
+        headerContainer.addView(headerControlsRow)
+        root.addView(headerContainer)
+
+        // ── TAB BAR KHUSUS LAYAR SEMPIT (HP PORTRAIT / SPLIT-SCREEN) ──
+        mobileTabBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0F172A"))
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+        }
+        btnTabLive = createStyledButton("🎙️ Live & Transkrip", "#4F46E5", "#FFFFFF", bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = dp(6)
+            }
+            setOnClickListener {
+                activeMobileTabIsHistory = false
+                applyResponsiveLayout()
+            }
+        }
+        btnTabHistory = createStyledButton("🗂️ Riwayat Sesi", "#1E293B", "#CBD5E1", bold = true).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(6)
+            }
+            setOnClickListener {
+                activeMobileTabIsHistory = true
+                applyResponsiveLayout()
+            }
+        }
+        mobileTabBar.addView(btnTabLive)
+        mobileTabBar.addView(btnTabHistory)
+        root.addView(mobileTabBar)
+
+        // ── BODY UTAMA ──
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(20, 16, 20, 16)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
@@ -190,14 +353,10 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
 
         // ================= KOLOM KIRI: SIDEBAR RIWAYAT SESI =================
-        val sidebar = LinearLayout(this).apply {
+        sidebarContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg("#111827", 16f, "#1E293B", 2)
-            setPadding(20, 20, 20, 20)
-            layoutParams = LinearLayout.LayoutParams(
-                (resources.displayMetrics.widthPixels * 0.28).toInt().coerceIn(320, 520),
-                ViewGroup.LayoutParams.MATCH_PARENT
-            ).apply { rightMargin = 20 }
+            background = roundedBg("#111827", dp(12).toFloat(), "#1E293B", dp(1).coerceAtLeast(1))
+            setPadding(dp(12), dp(12), dp(12), dp(12))
         }
 
         val sbTop = LinearLayout(this).apply {
@@ -207,102 +366,104 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         val sbHeaderLbl = TextView(this).apply {
             text = "🗂️ RIWAYAT SESI"
             setTextColor(Color.parseColor("#A5B4FC"))
-            textSize = 13f
+            textSize = 12.5f
             setTypeface(typeface, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
-        val btnNewSes = Button(this).apply {
-            text = "＋ Sesi Baru"
-            setTextColor(Color.WHITE)
-            textSize = 11f
-            background = roundedBg("#4F46E5", 10f)
+        val btnNewSes = createStyledButton("＋ Sesi Baru", "#4F46E5", "#FFFFFF", bold = true).apply {
             setOnClickListener { createNewSessionDialog() }
         }
         sbTop.addView(sbHeaderLbl)
         sbTop.addView(btnNewSes)
-        sidebar.addView(sbTop)
+        sidebarContainer.addView(sbTop)
 
         edtHistorySearch = EditText(this).apply {
             hint = "🔍 Cari lintas riwayat sesi..."
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.parseColor("#F8FAFC"))
             textSize = 12f
-            background = roundedBg("#1E293B", 10f, "#334155", 2)
-            setPadding(18, 12, 18, 12)
+            isSingleLine = true
+            background = roundedBg("#1E293B", dp(8).toFloat(), "#334155", 1)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    refreshHistorySidebar()
+                    refreshHistorySidebar(debounceMs = 200L)
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
-        val histSearchLp = LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 14; bottomMargin = 14 }
-        sidebar.addView(edtHistorySearch, histSearchLp)
+        sidebarContainer.addView(
+            edtHistorySearch,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(10); bottomMargin = dp(10) }
+        )
 
-        historyListView = ListView(this).apply {
-            dividerHeight = 8
-            background = roundedBg("#0B1120", 12f, "#1E293B", 2)
-            setPadding(8, 8, 8, 8)
+        sessionAdapter = SessionListAdapter(
+            onSessionSelected = { chosen ->
+                if (chosen.id != TranscriptRepository.currentSessionId) {
+                    uiScope.launch {
+                        withContext(Dispatchers.IO) {
+                            TranscriptRepository.switchSession(chosen.id, chosen.title)
+                        }
+                        lblActiveSessionTitle.text = "📌 ${chosen.title}"
+                        selectedSpeakerFilter = "Semua Pembicara"
+                        activeMobileTabIsHistory = false
+                        applyResponsiveLayout()
+                        refreshItemsView(forceScrollToBottom = true)
+                        refreshHistorySidebar()
+                    }
+                } else if (!isWideLayout()) {
+                    activeMobileTabIsHistory = false
+                    applyResponsiveLayout()
+                }
+            }
+        )
+
+        historyRecyclerView = RecyclerView(this).apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = sessionAdapter
+            itemAnimator = null
+            background = roundedBg("#0B1120", dp(10).toFloat(), "#1E293B", 1)
+            setPadding(dp(6), dp(6), dp(6), dp(6))
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
-            setOnItemClickListener { _, _, position, _ ->
-                if (position in sessionRecords.indices) {
-                    val chosen = sessionRecords[position]
-                    if (chosen.id != TranscriptRepository.currentSessionId) {
-                        TranscriptRepository.currentSessionId = chosen.id
-                        TranscriptRepository.currentSessionTitle = chosen.title
-                        TranscriptRepository.items = TranscriptRepository.db.getSessionItems(chosen.id)
-                        lblActiveSessionTitle.text = "📌 ${chosen.title}"
-                        refreshItemsView()
-                        refreshHistorySidebar()
-                    }
-                }
-            }
         }
-        sidebar.addView(historyListView)
+        sidebarContainer.addView(historyRecyclerView)
 
         val sbActions = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 14 }
+            ).apply { topMargin = dp(10) }
         }
-        val btnRenameSes = Button(this).apply {
-            text = "✎ Ubah Judul"
-            setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 11f
-            background = roundedBg("#1E293B", 10f)
+        val btnRenameSes = createStyledButton("✎ Ubah Judul", "#1E293B", "#E2E8F0").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = 8
+                rightMargin = dp(6)
             }
             setOnClickListener { renameCurrentSessionDialog() }
         }
-        val btnDeleteSes = Button(this).apply {
-            text = "🗑️ Hapus Sesi"
-            setTextColor(Color.parseColor("#F87171"))
-            textSize = 11f
-            background = roundedBg("#1E293B", 10f)
+        val btnDeleteSes = createStyledButton("🗑️ Hapus Sesi", "#1E293B", "#F87171").apply {
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                leftMargin = 8
+                leftMargin = dp(6)
             }
             setOnClickListener { deleteCurrentSessionDialog() }
         }
         sbActions.addView(btnRenameSes)
         sbActions.addView(btnDeleteSes)
-        sidebar.addView(sbActions)
+        sidebarContainer.addView(sbActions)
 
-        body.addView(sidebar)
+        body.addView(sidebarContainer)
 
         // ================= KOLOM KANAN: MONITOR LIVE & DAFTAR ITEM CAPTION =================
-        val mainCol = LinearLayout(this).apply {
+        mainColumnContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
@@ -310,8 +471,8 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         // 1. Kartu Monitor Tempat Caption Live + Pratinjau Hitam-Putih
         val monitorCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg("#111827", 16f, "#4F46E5", 2)
-            setPadding(22, 16, 22, 16)
+            background = roundedBg("#111827", dp(12).toFloat(), "#4F46E5", dp(1).coerceAtLeast(2))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
         }
 
         val monTop = LinearLayout(this).apply {
@@ -319,123 +480,135 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             gravity = Gravity.CENTER_VERTICAL
         }
         lblMonStatus = TextView(this).apply {
-            text = "⚡ PEMINDAIAN REAL-TIME AKTIF (0.35 Detik / In-Memory)"
+            text = "⚡ PEMINDAIAN REAL-TIME SIAP (TWS OK)"
             setTextColor(Color.parseColor("#34D399"))
-            textSize = 12f
+            textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         lblRectInfo = TextView(this).apply {
             text = formatRectLabel(TranscriptRepository.captureRect)
             setTextColor(Color.parseColor("#93C5FD"))
-            textSize = 11f
-            background = roundedBg("#1E293B", 8f)
-            setPadding(14, 6, 14, 6)
+            textSize = 10.5f
+            background = roundedBg("#1E293B", dp(6).toFloat())
+            setPadding(dp(8), dp(4), dp(8), dp(4))
         }
         monTop.addView(lblMonStatus)
-        monTop.addView(lblRectInfo)
+        monTop.addView(
+            lblRectInfo,
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(8) }
+        )
         monitorCard.addView(monTop)
 
         val monMid = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = roundedBg("#090D16", 12f, "#1E293B", 2)
-            setPadding(14, 12, 14, 12)
+            background = roundedBg("#090D16", dp(10).toFloat(), "#1E293B", 1)
+            setPadding(dp(10), dp(8), dp(10), dp(8))
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 10; bottomMargin = 10 }
+            ).apply { topMargin = dp(8); bottomMargin = dp(8) }
         }
 
         imgLiveThumb = ImageView(this).apply {
             setBackgroundColor(Color.parseColor("#0F172A"))
             scaleType = ImageView.ScaleType.FIT_CENTER
-            layoutParams = LinearLayout.LayoutParams(340, 96).apply { rightMargin = 18 }
+            layoutParams = LinearLayout.LayoutParams(dp(120), dp(48)).apply { rightMargin = dp(10) }
         }
         lblLivePreview = TextView(this).apply {
-            text = "Ketuk '🎯 Bidik Langsung Tempat Caption (Sentuh 1x)' untuk mengunci area teks Zoom, atau aktifkan Aksesibilitas untuk penyadapan langsung."
+            text = "Aktifkan Live Captions (CC) di Zoom, lalu nyalakan Aksesibilitas atau ketuk '🎯 Bidik 1x Sentuh'. Tetap berjalan lancar saat memakai TWS."
             setTextColor(Color.parseColor("#F1F5F9"))
-            textSize = 12f
-            setTypeface(typeface, Typeface.BOLD)
+            textSize = 11.5f
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         monMid.addView(imgLiveThumb)
         monMid.addView(lblLivePreview)
         monitorCard.addView(monMid)
 
+        val monBtnsScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
         val monBtns = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
         }
-        val btnDirectPick = Button(this).apply {
-            text = "🎯 Bidik Langsung Tempat Caption (Sentuh 1x)"
-            setTextColor(Color.parseColor("#052E16"))
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#10B981", 10f)
-            setPadding(20, 10, 20, 10)
+        val btnDirectPick = createStyledButton(
+            "🎯 Bidik 1x Sentuh",
+            "#10B981",
+            "#052E16",
+            bold = true
+        ).apply {
             setOnClickListener { triggerDirectClickPicker() }
         }
-        val btnAutoSnap = Button(this).apply {
-            text = "⚡ Auto-Snap Caption Bawah"
-            setTextColor(Color.WHITE)
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#4F46E5", 10f)
-            setPadding(18, 10, 18, 10)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 12 }
+        val btnAutoSnap = createStyledButton(
+            "⚡ Auto-Snap Bawah",
+            "#4F46E5",
+            "#FFFFFF",
+            bold = true
+        ).apply {
             setOnClickListener { triggerAutoSnapBottom() }
         }
-        val btnAccessibility = Button(this).apply {
-            text = "⚙️ Izin Aksesibilitas (Tanpa OCR)"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            textSize = 11f
-            background = roundedBg("#1E293B", 10f)
-            setPadding(18, 10, 18, 10)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 12 }
+        val btnAccessibility = createStyledButton(
+            "⚙️ Aksesibilitas (Tanpa OCR)",
+            "#1E293B",
+            "#CBD5E1"
+        ).apply {
             setOnClickListener {
-                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                try {
+                    startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                } catch (_: ActivityNotFoundException) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Buka Pengaturan > Aksesibilitas secara manual di perangkat Anda.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
         monBtns.addView(btnDirectPick)
-        monBtns.addView(btnAutoSnap)
-        monBtns.addView(btnAccessibility)
-        monitorCard.addView(monBtns)
+        monBtns.addView(btnAutoSnap, marginStartParams(dp(8)))
+        monBtns.addView(btnAccessibility, marginStartParams(dp(8)))
+        monBtnsScroll.addView(monBtns)
+        monitorCard.addView(monBtnsScroll)
 
-        mainCol.addView(monitorCard)
+        mainColumnContainer.addView(monitorCard)
 
         // 2. Baris Info Sesi Aktif & Statistik
         val statsBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            background = roundedBg("#111827", 12f, "#1E293B", 2)
-            setPadding(20, 12, 20, 12)
+            background = roundedBg("#111827", dp(10).toFloat(), "#1E293B", 1)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 12; bottomMargin = 10 }
+            ).apply { topMargin = dp(8); bottomMargin = dp(8) }
         }
         lblActiveSessionTitle = TextView(this).apply {
             text = "📌 ${TranscriptRepository.currentSessionTitle}"
             setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 13f
+            textSize = 12.5f
             setTypeface(typeface, Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         lblStatsSummary = TextView(this).apply {
-            text = "0 Item Caption  ·  0 Pembicara  ·  0 Kata"
+            text = "0 Item · 0 Pembicara · 0 Kata"
             setTextColor(Color.parseColor("#38BDF8"))
-            textSize = 12f
+            textSize = 11f
             setTypeface(typeface, Typeface.BOLD)
         }
         statsBar.addView(lblActiveSessionTitle)
-        statsBar.addView(lblStatsSummary)
-        mainCol.addView(statsBar)
+        statsBar.addView(lblStatsSummary, marginStartParams(dp(8)))
+        mainColumnContainer.addView(statsBar)
 
         // 3. Baris Pencarian & Filter Pembicara
         val filterBar = LinearLayout(this).apply {
@@ -444,98 +617,114 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 10 }
+            ).apply { bottomMargin = dp(8) }
         }
 
         edtItemSearch = EditText(this).apply {
-            hint = "🔍 Cari kata atau pembicara di sesi ini..."
+            hint = "🔍 Cari kata / pembicara..."
             setHintTextColor(Color.parseColor("#94A3B8"))
             setTextColor(Color.WHITE)
             textSize = 12f
-            background = roundedBg("#111827", 10f, "#1E293B", 2)
-            setPadding(18, 12, 18, 12)
+            isSingleLine = true
+            background = roundedBg("#111827", dp(8).toFloat(), "#1E293B", 1)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = 12
+                rightMargin = dp(8)
             }
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    refreshItemsView()
+                    refreshItemsView(forceScrollToBottom = false)
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
         }
 
         spinnerSpeaker = Spinner(this).apply {
-            background = roundedBg("#1E293B", 10f)
-            setPadding(14, 8, 14, 8)
+            background = roundedBg("#1E293B", dp(8).toFloat())
+            setPadding(dp(6), dp(4), dp(6), dp(4))
             onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
                 override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
-                    selectedSpeakerFilter = parent?.getItemAtPosition(pos)?.toString() ?: "Semua Pembicara"
-                    refreshItemsView()
+                    if (isUpdatingSpinner) return
+                    val chosen = parent?.getItemAtPosition(pos)?.toString() ?: "Semua Pembicara"
+                    if (chosen != selectedSpeakerFilter) {
+                        selectedSpeakerFilter = chosen
+                        refreshItemsView(forceScrollToBottom = false)
+                    }
                 }
                 override fun onNothingSelected(parent: AdapterView<*>?) {}
             }
         }
 
-        val btnRenameSpeaker = Button(this).apply {
-            text = "✎ Ubah Nama Pembicara"
-            setTextColor(Color.parseColor("#A5B4FC"))
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#1E293B", 10f)
-            setPadding(18, 10, 18, 10)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 12 }
+        val btnRenameSpeaker = createStyledButton("✎ Pembicara", "#1E293B", "#A5B4FC", bold = true).apply {
             setOnClickListener { renameSpeakerDialog() }
         }
 
         filterBar.addView(edtItemSearch)
-        filterBar.addView(spinnerSpeaker)
-        filterBar.addView(btnRenameSpeaker)
-        mainCol.addView(filterBar)
+        filterBar.addView(
+            spinnerSpeaker,
+            LinearLayout.LayoutParams(dp(135), ViewGroup.LayoutParams.WRAP_CONTENT)
+        )
+        filterBar.addView(btnRenameSpeaker, marginStartParams(dp(6)))
+        mainColumnContainer.addView(filterBar)
 
-        // 4. Daftar Item Caption Real-Time
-        itemsListView = ListView(this).apply {
-            dividerHeight = 6
-            background = roundedBg("#0B1120", 14f, "#1E293B", 2)
-            setPadding(12, 12, 12, 12)
+        // 4. Daftar Item Caption Real-Time (RecyclerView + DiffUtil + Smart Auto-Scroll)
+        val listWrap = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#0B1120", dp(10).toFloat(), "#1E293B", 1)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 0,
                 1f
-            ).apply { bottomMargin = 12 }
-            setOnItemClickListener { _, _, position, _ ->
-                if (position in displayedItems.indices) {
-                    val item = displayedItems[position]
-                    copyToClipboard("[${item.timestamp}] ${item.speaker}: ${item.text}")
-                    Toast.makeText(
-                        this@MainActivity,
-                        "Disalin ke Clipboard: ${item.speaker}",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-            }
+            ).apply { bottomMargin = dp(8) }
         }
-        mainCol.addView(itemsListView)
 
-        // 5. Footer Tombol Ekspor & Utilitas
+        emptyItemsHint = TextView(this).apply {
+            text = "Belum ada item caption pada sesi ini.\nAktifkan Live Captions (CC) di Zoom dan mulai rapat (tetap berjalan saat memakai TWS)."
+            setTextColor(Color.parseColor("#94A3B8"))
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setPadding(dp(20), dp(32), dp(20), dp(32))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        captionAdapter = CaptionListAdapter { item ->
+            copyToClipboard("[${item.timestamp}] ${item.speaker}: ${item.text}")
+            Toast.makeText(this, "Disalin: ${item.speaker}", Toast.LENGTH_SHORT).show()
+        }
+
+        itemsLayoutManager = LinearLayoutManager(this)
+        itemsRecyclerView = RecyclerView(this).apply {
+            layoutManager = itemsLayoutManager
+            adapter = captionAdapter
+            itemAnimator = null
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        listWrap.addView(emptyItemsHint)
+        listWrap.addView(itemsRecyclerView)
+        mainColumnContainer.addView(listWrap)
+
+        // 5. Footer Tombol Ekspor & Utilitas (HorizontalScrollView agar muat rapi di HP portrait)
+        val footerScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+        }
         val footer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
 
-        val btnCopyAll = Button(this).apply {
-            text = "📋 Salin Transkrip Sesi Ini"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#1E293B", 10f)
-            setPadding(20, 12, 20, 12)
+        val btnCopyAll = createStyledButton("📋 Salin Semua", "#1E293B", "#F8FAFC", bold = true).apply {
             setOnClickListener {
-                if (TranscriptRepository.items.isEmpty()) {
+                if (!TranscriptRepository.hasItems()) {
                     Toast.makeText(this@MainActivity, "Belum ada item caption.", Toast.LENGTH_SHORT).show()
                 } else {
                     copyToClipboard(formatAsTxt())
@@ -544,58 +733,110 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             }
         }
 
-        val btnExportMd = Button(this).apply {
-            text = "📝 Simpan Markdown (.MD)"
-            setTextColor(Color.WHITE)
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#4F46E5", 10f)
-            setPadding(20, 12, 20, 12)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 12 }
-            setOnClickListener { startExportDocument( isMarkdown = true ) }
+        val btnShareAll = createStyledButton("📤 Bagikan", "#0EA5E9", "#082F49", bold = true).apply {
+            setOnClickListener { shareTranscriptText() }
         }
 
-        val btnExportTxt = Button(this).apply {
-            text = "📄 Simpan Teks (.TXT)"
-            setTextColor(Color.parseColor("#F8FAFC"))
-            textSize = 11f
-            setTypeface(typeface, Typeface.BOLD)
-            background = roundedBg("#1E293B", 10f)
-            setPadding(20, 12, 20, 12)
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 12 }
-            setOnClickListener { startExportDocument( isMarkdown = false ) }
+        val btnExportMd = createStyledButton("📝 Simpan .MD", "#4F46E5", "#FFFFFF", bold = true).apply {
+            setOnClickListener { startExportDocument(isMarkdown = true) }
         }
 
-        val spacer = View(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        val btnExportTxt = createStyledButton("📄 Simpan .TXT", "#1E293B", "#F8FAFC", bold = true).apply {
+            setOnClickListener { startExportDocument(isMarkdown = false) }
         }
 
-        val btnClearItems = Button(this).apply {
-            text = "🗑️ Kosongkan Sesi Ini"
-            setTextColor(Color.parseColor("#F87171"))
-            textSize = 11f
-            background = roundedBg("#1E293B", 10f)
-            setPadding(18, 12, 18, 12)
+        val btnClearItems = createStyledButton("🗑️ Kosongkan", "#1E293B", "#F87171").apply {
             setOnClickListener { clearCurrentSessionDialog() }
         }
 
         footer.addView(btnCopyAll)
-        footer.addView(btnExportMd)
-        footer.addView(btnExportTxt)
-        footer.addView(spacer)
-        footer.addView(btnClearItems)
+        footer.addView(btnShareAll, marginStartParams(dp(8)))
+        footer.addView(btnExportMd, marginStartParams(dp(8)))
+        footer.addView(btnExportTxt, marginStartParams(dp(8)))
+        footer.addView(btnClearItems, marginStartParams(dp(8)))
+        footerScroll.addView(footer)
 
-        mainCol.addView(footer)
-        body.addView(mainCol)
+        mainColumnContainer.addView(footerScroll)
+        body.addView(mainColumnContainer)
         root.addView(body)
 
         return root
+    }
+
+    private fun applyResponsiveLayout() {
+        val wide = isWideLayout()
+        if (wide) {
+            mobileTabBar.visibility = View.GONE
+            sidebarContainer.visibility = View.VISIBLE
+            mainColumnContainer.visibility = View.VISIBLE
+
+            val sidebarW = (resources.displayMetrics.widthPixels * 0.30).toInt().coerceIn(dp(250), dp(360))
+            sidebarContainer.layoutParams = LinearLayout.LayoutParams(
+                sidebarW,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            ).apply { rightMargin = dp(12) }
+            mainColumnContainer.layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                1f
+            )
+        } else {
+            mobileTabBar.visibility = View.VISIBLE
+            sidebarContainer.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            mainColumnContainer.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            sidebarContainer.visibility = if (activeMobileTabIsHistory) View.VISIBLE else View.GONE
+            mainColumnContainer.visibility = if (activeMobileTabIsHistory) View.GONE else View.VISIBLE
+
+            if (activeMobileTabIsHistory) {
+                btnTabHistory.background = roundedBg("#4F46E5", dp(8).toFloat())
+                btnTabHistory.setTextColor(Color.WHITE)
+                btnTabLive.background = roundedBg("#1E293B", dp(8).toFloat())
+                btnTabLive.setTextColor(Color.parseColor("#CBD5E1"))
+            } else {
+                btnTabLive.background = roundedBg("#4F46E5", dp(8).toFloat())
+                btnTabLive.setTextColor(Color.WHITE)
+                btnTabHistory.background = roundedBg("#1E293B", dp(8).toFloat())
+                btnTabHistory.setTextColor(Color.parseColor("#CBD5E1"))
+            }
+        }
+    }
+
+    private fun isCheckedStateFix(value: Boolean) {
+        chkFloatingOverlay.isChecked = value
+    }
+
+    private fun createStyledButton(
+        label: String,
+        bgHex: String,
+        textHex: String,
+        bold: Boolean = false
+    ): Button {
+        return Button(this).apply {
+            text = label
+            isAllCaps = false
+            setTextColor(Color.parseColor(textHex))
+            textSize = 11.5f
+            if (bold) setTypeface(typeface, Typeface.BOLD)
+            background = roundedBg(bgHex, dp(8).toFloat())
+            minHeight = 0
+            minimumHeight = 0
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+        }
+    }
+
+    private fun marginStartParams(marginPx: Int): LinearLayout.LayoutParams {
+        return LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { leftMargin = marginPx }
     }
 
     private fun roundedBg(fillHex: String, radius: Float, strokeHex: String? = null, strokeW: Int = 0): GradientDrawable {
@@ -609,40 +850,89 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
     }
 
     private fun formatRectLabel(r: CaptureRect): String {
-        return "Area Terkunci: X=${r.x}, Y=${r.y} (${r.w}×${r.h} px)"
+        return "Area: ${r.x},${r.y} (${r.w}×${r.h})"
     }
 
-    private fun toggleRecording() {
-        TranscriptRepository.isRecording = !TranscriptRepository.isRecording
+    private fun updateEngineStatusLabel() {
+        val accText = if (TranscriptRepository.isAccessibilityActive) "Aktif" else "Mati"
+        val ocrText = if (TranscriptRepository.isOcrProjectionActive) "Aktif" else "Siap"
+        val bridgeText = if (TranscriptRepository.isBridgeRunning) "Aktif" else "Mati"
+
+        val anyCaptureActive = TranscriptRepository.isAccessibilityActive || TranscriptRepository.isOcrProjectionActive
+        val dot = if (anyCaptureActive) "🟢" else "🟡"
+        lblEngineSub.text = "$dot Aksesibilitas: $accText · OCR Layar: $ocrText · Bridge: $bridgeText"
+        lblEngineSub.setTextColor(
+            Color.parseColor(if (anyCaptureActive) "#34D399" else "#FBBF24")
+        )
+    }
+
+    private fun syncRecordingToggleUi() {
         if (TranscriptRepository.isRecording) {
-            btnRecordToggle.text = "⏸ Jeda Perekaman"
-            btnRecordToggle.background = roundedBg("#10B981", 12f)
+            btnRecordToggle.text = "⏸ Jeda Rekam"
+            btnRecordToggle.background = roundedBg("#10B981", dp(8).toFloat())
             btnRecordToggle.setTextColor(Color.parseColor("#052E16"))
-            lblMonStatus.text = "⚡ PEMINDAIAN REAL-TIME AKTIF"
+            lblMonStatus.text = "⚡ PEMINDAIAN REAL-TIME AKTIF (TWS OK)"
             lblMonStatus.setTextColor(Color.parseColor("#34D399"))
         } else {
-            btnRecordToggle.text = "▶ Lanjutkan Perekaman"
-            btnRecordToggle.background = roundedBg("#F59E0B", 12f)
+            btnRecordToggle.text = "▶ Lanjut Rekam"
+            btnRecordToggle.background = roundedBg("#F59E0B", dp(8).toFloat())
             btnRecordToggle.setTextColor(Color.parseColor("#451A03"))
             lblMonStatus.text = "⏸ PEREKAMAN DIJEDA"
             lblMonStatus.setTextColor(Color.parseColor("#FBBF24"))
         }
     }
 
+    private fun toggleRecording() {
+        TranscriptRepository.isRecording = !TranscriptRepository.isRecording
+        syncRecordingToggleUi()
+    }
+
     // =========================================================================
-    // IZIN OVERLAY & MEDIA PROJECTION (TANGKAP LAYAR HUAWEI TABLET)
+    // IZIN OVERLAY & MEDIA PROJECTION (REUSE PROYEKSI AKTIF, TANPA RACE CONDITION)
     // =========================================================================
     private fun requestOverlayPermission() {
         Toast.makeText(
             this,
-            "Aktifkan izin 'Tampilkan di atas aplikasi lain' untuk menggunakan pembidik & jendela mengambang.",
+            "Aktifkan izin 'Tampilkan di atas aplikasi lain' untuk pembidik & jendela mengambang.",
             Toast.LENGTH_LONG
         ).show()
-        val intent = Intent(
-            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
-            Uri.parse("package:$packageName")
-        )
-        startActivity(intent)
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(
+                this,
+                "Buka Pengaturan > Aplikasi > Izin Tampilkan di Atas Aplikasi Lain secara manual.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    /**
+     * Dipanggil saat pengguna menekan tombol `🎯 Bidik` di Jendela Mini Mengambang:
+     * Jika proyeksi sudah aktif, langsung buka overlay pembidik tanpa mengganggu layar Zoom.
+     * Jika belum aktif, bawa MainActivity ke depan secara aman agar izin MediaProjection tidak diblokir BAL.
+     */
+    private fun triggerPickerFromFloatingWindow() {
+        if (TranscriptRepository.isOcrProjectionActive) {
+            val pickIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
+                action = ScreenCaptureOcrService.ACTION_OPEN_PICKER
+            }
+            startService(pickIntent)
+            return
+        }
+        try {
+            val bringFront = Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                putExtra(EXTRA_TRIGGER_PICKER, true)
+            }
+            startActivity(bringFront)
+        } catch (_: Exception) {
+            Toast.makeText(this, "Buka aplikasi Transcriber untuk memberi izin tangkap layar.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun triggerDirectClickPicker() {
@@ -650,17 +940,37 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             requestOverlayPermission()
             return
         }
-        pendingPickerAfterProjection = true
-        val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        if (TranscriptRepository.isOcrProjectionActive) {
+            val pickIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
+                action = ScreenCaptureOcrService.ACTION_OPEN_PICKER
+            }
+            startService(pickIntent)
+            return
+        }
+        pendingProjectionAction = ScreenCaptureOcrService.ACTION_OPEN_PICKER
+        requestMediaProjection()
     }
 
     private fun triggerAutoSnapBottom() {
-        pendingPickerAfterProjection = false
+        if (TranscriptRepository.isOcrProjectionActive) {
+            val snapIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
+                action = ScreenCaptureOcrService.ACTION_AUTO_SNAP_BOTTOM
+            }
+            startService(snapIntent)
+            return
+        }
+        pendingProjectionAction = ScreenCaptureOcrService.ACTION_AUTO_SNAP_BOTTOM
+        requestMediaProjection()
+    }
+
+    private fun requestMediaProjection() {
         val mpm = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-        @Suppress("DEPRECATION")
-        startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(mpm.createScreenCaptureIntent(), REQ_MEDIA_PROJECTION)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Perangkat ini tidak mendukung izin tangkap layar.", Toast.LENGTH_LONG).show()
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -671,113 +981,135 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
                 action = ScreenCaptureOcrService.ACTION_START_PROJECTION
                 putExtra(ScreenCaptureOcrService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(ScreenCaptureOcrService.EXTRA_RESULT_DATA, data)
+                putExtra(ScreenCaptureOcrService.EXTRA_POST_ACTION, pendingProjectionAction)
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 startForegroundService(svc)
             } else {
                 startService(svc)
             }
-
-            if (pendingPickerAfterProjection) {
-                // Buka Overlay Bidik 1x Sentuh
-                val pickIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
-                    action = ScreenCaptureOcrService.ACTION_OPEN_PICKER
-                }
-                startService(pickIntent)
-            } else {
-                val snapIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
-                    action = ScreenCaptureOcrService.ACTION_AUTO_SNAP_BOTTOM
-                }
-                startService(snapIntent)
-            }
         } else if ((requestCode == REQ_EXPORT_MD || requestCode == REQ_EXPORT_TXT) && resultCode == Activity.RESULT_OK) {
             val uri = data?.data ?: return
             val content = if (requestCode == REQ_EXPORT_MD) formatAsMd() else formatAsTxt()
-            try {
-                contentResolver.openOutputStream(uri)?.use { out ->
-                    OutputStreamWriter(out, Charsets.UTF_8).use { writer ->
-                        writer.write(content)
+            uiScope.launch {
+                val error = withContext(Dispatchers.IO) {
+                    try {
+                        val outStream = contentResolver.openOutputStream(uri)
+                            ?: return@withContext "Tidak dapat membuka file tujuan"
+                        outStream.use { out ->
+                            OutputStreamWriter(out, Charsets.UTF_8).use { writer ->
+                                writer.write(content)
+                            }
+                        }
+                        null
+                    } catch (e: Exception) {
+                        e.message ?: "Gagal menulis file"
                     }
                 }
-                Toast.makeText(this, "Transkrip berhasil disimpan!", Toast.LENGTH_LONG).show()
-            } catch (e: Exception) {
-                Toast.makeText(this, "Gagal menyimpan file: ${e.message}", Toast.LENGTH_LONG).show()
+                if (error == null) {
+                    Toast.makeText(this@MainActivity, "Transkrip berhasil disimpan!", Toast.LENGTH_LONG).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Gagal menyimpan file: $error", Toast.LENGTH_LONG).show()
+                }
             }
         }
     }
 
     // =========================================================================
-    // MANAJEMEN SESI & DAFTAR ITEM CAPTION
+    // MANAJEMEN SESI & DAFTAR ITEM CAPTION (ASINKRON + DIFFUTIL + SMART SCROLL)
     // =========================================================================
-    private fun refreshHistorySidebar() {
-        sessionRecords = TranscriptRepository.db.listSessions(edtHistorySearch.text.toString())
-        val labels = sessionRecords.map { ses ->
-            val marker = if (ses.id == TranscriptRepository.currentSessionId) "🟢" else "📄"
-            "$marker ${ses.title} (${ses.itemCount} item)"
-        }
-        historyListView.adapter = object : ArrayAdapter<String>(
-            this,
-            android.R.layout.simple_list_item_1,
-            labels
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val tv = super.getView(position, convertView, parent) as TextView
-                tv.setTextColor(Color.parseColor("#E2E8F0"))
-                tv.textSize = 12f
-                val isCurrent = sessionRecords.getOrNull(position)?.id == TranscriptRepository.currentSessionId
-                tv.setBackgroundColor(if (isCurrent) Color.parseColor("#3730A3") else Color.TRANSPARENT)
-                return tv
+    private fun refreshHistorySidebar(debounceMs: Long = 0L) {
+        val query = edtHistorySearch.text.toString()
+        historySearchJob?.cancel()
+        historySearchJob = uiScope.launch {
+            if (debounceMs > 0L) {
+                delay(debounceMs)
             }
+            val sessions = withContext(Dispatchers.IO) {
+                TranscriptRepository.db.listSessions(query)
+            }
+            val activeId = TranscriptRepository.currentSessionId
+            btnTabHistory.text = "🗂️ Riwayat (${sessions.size})"
+            sessionAdapter.submitList(sessions.map { SessionUiItem(it, it.id == activeId) })
         }
     }
 
-    private fun refreshItemsView() {
-        val allItems = TranscriptRepository.items
+    private fun refreshItemsView(forceScrollToBottom: Boolean) {
+        val allItems = TranscriptRepository.getItemsSnapshot()
         val speakers = listOf("Semua Pembicara") + allItems.map { it.speaker }.distinct().sorted()
-        val spkAdapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, speakers)
-        if (spinnerSpeaker.adapter?.count != speakers.size) {
+
+        if (speakers != lastSpeakerOptions) {
+            lastSpeakerOptions = speakers
+            isUpdatingSpinner = true
+            val spkAdapter = object : ArrayAdapter<String>(
+                this,
+                android.R.layout.simple_spinner_item,
+                speakers
+            ) {
+                override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val tv = super.getView(position, convertView, parent) as TextView
+                    tv.setTextColor(Color.parseColor("#F8FAFC"))
+                    tv.textSize = 11.5f
+                    tv.maxLines = 1
+                    tv.ellipsize = TextUtils.TruncateAt.END
+                    return tv
+                }
+
+                override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+                    val tv = super.getDropDownView(position, convertView, parent) as TextView
+                    tv.setBackgroundColor(Color.parseColor("#1E293B"))
+                    tv.setTextColor(Color.parseColor("#F8FAFC"))
+                    tv.textSize = 12f
+                    tv.setPadding(dp(12), dp(10), dp(12), dp(10))
+                    return tv
+                }
+            }
             spinnerSpeaker.adapter = spkAdapter
+            val idx = speakers.indexOf(selectedSpeakerFilter)
+            if (idx >= 0) {
+                spinnerSpeaker.setSelection(idx, false)
+            } else {
+                selectedSpeakerFilter = "Semua Pembicara"
+                spinnerSpeaker.setSelection(0, false)
+            }
+            isUpdatingSpinner = false
         }
 
         val q = edtItemSearch.text.toString().trim().lowercase(Locale.getDefault())
-        displayedItems = allItems.filter { item ->
+        val filtered = allItems.filter { item ->
             val matchSpk = (selectedSpeakerFilter == "Semua Pembicara" || item.speaker == selectedSpeakerFilter)
             val matchQ = q.isEmpty() ||
                 item.speaker.lowercase(Locale.getDefault()).contains(q) ||
                 item.text.lowercase(Locale.getDefault()).contains(q)
             matchSpk && matchQ
         }
+        val indexedFiltered = filtered.mapIndexed { idx, item -> IndexedCaptionItem(idx + 1, item) }
 
-        val rows = displayedItems.mapIndexed { idx, item ->
-            "#${idx + 1}  [${item.timestamp}]  [${item.initials}] ${item.speaker}:\n${item.text}"
-        }
+        val prevCount = captionAdapter.itemCount
+        val lastVisible = itemsLayoutManager.findLastVisibleItemPosition()
+        val shouldAutoScroll = forceScrollToBottom ||
+            prevCount == 0 ||
+            lastVisible >= prevCount - 2 ||
+            !itemsRecyclerView.canScrollVertically(1)
 
-        itemsListView.adapter = object : ArrayAdapter<String>(
-            this,
-            android.R.layout.simple_list_item_1,
-            rows
-        ) {
-            override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-                val tv = super.getView(position, convertView, parent) as TextView
-                tv.setTextColor(Color.parseColor("#F1F5F9"))
-                tv.textSize = 13f
-                tv.setPadding(16, 14, 16, 14)
-                return tv
+        emptyItemsHint.visibility = if (indexedFiltered.isEmpty()) View.VISIBLE else View.GONE
+        itemsRecyclerView.visibility = if (indexedFiltered.isEmpty()) View.GONE else View.VISIBLE
+
+        captionAdapter.submitList(indexedFiltered) {
+            if (shouldAutoScroll && indexedFiltered.isNotEmpty()) {
+                itemsRecyclerView.scrollToPosition(indexedFiltered.size - 1)
             }
-        }
-        if (displayedItems.isNotEmpty()) {
-            itemsListView.setSelection(displayedItems.size - 1)
         }
 
         val uniqueSpeakers = allItems.map { it.speaker }.distinct().size
-        val totalWords = allItems.sumOf { if (it.text.isBlank()) 0 else it.text.trim().split(Regex("\\s+")).size }
-        lblStatsSummary.text = "${allItems.size} Item Caption  ·  $uniqueSpeakers Pembicara  ·  $totalWords Kata"
+        val totalWords = allItems.sumOf { if (it.text.isBlank()) 0 else it.text.trim().split(WHITESPACE_REGEX).size }
+        lblStatsSummary.text = "${allItems.size} Item · $uniqueSpeakers Pembicara · $totalWords Kata"
     }
 
     private fun createNewSessionDialog() {
+        val fmt = DateTimeFormatter.ofPattern("dd MMM yyyy, HH:mm", Locale.getDefault())
         val input = EditText(this).apply {
-            val fmt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
-            setText("Sesi Meeting — ${fmt.format(Date())}")
+            setText("Sesi Meeting — ${LocalDateTime.now().format(fmt)}")
         }
         AlertDialog.Builder(this)
             .setTitle("Buat Sesi Meeting Baru")
@@ -785,13 +1117,17 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             .setPositiveButton("Buat") { _, _ ->
                 val title = input.text.toString().trim()
                 if (title.isNotEmpty()) {
-                    val newId = TranscriptRepository.db.createSession(title)
-                    TranscriptRepository.currentSessionId = newId
-                    TranscriptRepository.currentSessionTitle = title
-                    TranscriptRepository.items = mutableListOf()
-                    lblActiveSessionTitle.text = "📌 $title"
-                    refreshHistorySidebar()
-                    refreshItemsView()
+                    uiScope.launch {
+                        withContext(Dispatchers.IO) {
+                            TranscriptRepository.createAndSelectSession(title)
+                        }
+                        lblActiveSessionTitle.text = "📌 $title"
+                        selectedSpeakerFilter = "Semua Pembicara"
+                        activeMobileTabIsHistory = false
+                        applyResponsiveLayout()
+                        refreshHistorySidebar()
+                        refreshItemsView(forceScrollToBottom = true)
+                    }
                 }
             }
             .setNegativeButton("Batal", null)
@@ -808,10 +1144,13 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             .setPositiveButton("Simpan") { _, _ ->
                 val newTitle = input.text.toString().trim()
                 if (newTitle.isNotEmpty()) {
-                    TranscriptRepository.currentSessionTitle = newTitle
-                    TranscriptRepository.db.renameSession(TranscriptRepository.currentSessionId, newTitle)
-                    lblActiveSessionTitle.text = "📌 $newTitle"
-                    refreshHistorySidebar()
+                    uiScope.launch {
+                        withContext(Dispatchers.IO) {
+                            TranscriptRepository.renameCurrentSession(newTitle)
+                        }
+                        lblActiveSessionTitle.text = "📌 $newTitle"
+                        refreshHistorySidebar()
+                    }
                 }
             }
             .setNegativeButton("Batal", null)
@@ -823,45 +1162,48 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             .setTitle("Hapus Sesi History")
             .setMessage("Yakin ingin menghapus sesi '${TranscriptRepository.currentSessionTitle}' beserta seluruh item caption di dalamnya?")
             .setPositiveButton("Hapus") { _, _ ->
-                TranscriptRepository.db.deleteSession(TranscriptRepository.currentSessionId)
-                val rem = TranscriptRepository.db.listSessions()
-                if (rem.isNotEmpty()) {
-                    TranscriptRepository.currentSessionId = rem.first().id
-                    TranscriptRepository.currentSessionTitle = rem.first().title
-                } else {
-                    TranscriptRepository.currentSessionId = TranscriptRepository.db.createSession()
-                    val fresh = TranscriptRepository.db.listSessions()
-                    TranscriptRepository.currentSessionTitle = fresh.first().title
+                uiScope.launch {
+                    val (_, newTitle) = withContext(Dispatchers.IO) {
+                        TranscriptRepository.deleteCurrentSession()
+                    }
+                    lblActiveSessionTitle.text = "📌 $newTitle"
+                    selectedSpeakerFilter = "Semua Pembicara"
+                    refreshHistorySidebar()
+                    refreshItemsView(forceScrollToBottom = true)
                 }
-                TranscriptRepository.items = TranscriptRepository.db.getSessionItems(TranscriptRepository.currentSessionId)
-                lblActiveSessionTitle.text = "📌 ${TranscriptRepository.currentSessionTitle}"
-                refreshHistorySidebar()
-                refreshItemsView()
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
     private fun clearCurrentSessionDialog() {
-        if (TranscriptRepository.items.isEmpty()) return
+        if (!TranscriptRepository.hasItems()) return
         AlertDialog.Builder(this)
             .setTitle("Kosongkan Sesi")
             .setMessage("Hapus semua item caption pada sesi aktif ini?")
             .setPositiveButton("Kosongkan") { _, _ ->
-                TranscriptRepository.db.clearSessionItems(TranscriptRepository.currentSessionId)
-                TranscriptRepository.items.clear()
-                refreshHistorySidebar()
-                refreshItemsView()
+                uiScope.launch {
+                    withContext(Dispatchers.IO) {
+                        TranscriptRepository.clearCurrentSession()
+                    }
+                    refreshHistorySidebar()
+                    refreshItemsView(forceScrollToBottom = true)
+                }
             }
             .setNegativeButton("Batal", null)
             .show()
     }
 
     private fun renameSpeakerDialog() {
-        val defaultOld = TranscriptRepository.items.lastOrNull()?.speaker ?: "Pembicara"
+        val snapshot = TranscriptRepository.getItemsSnapshot()
+        val defaultOld = if (selectedSpeakerFilter != "Semua Pembicara") {
+            selectedSpeakerFilter
+        } else {
+            snapshot.lastOrNull()?.speaker ?: "Pembicara"
+        }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 20, 40, 10)
+            setPadding(dp(20), dp(12), dp(20), dp(4))
         }
         val edtOld = EditText(this).apply {
             hint = "Nama/Inisial Pembicara Lama"
@@ -881,15 +1223,15 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
                 val oldClean = edtOld.text.toString().trim()
                 val newClean = edtNew.text.toString().trim()
                 if (oldClean.isNotEmpty() && newClean.isNotEmpty()) {
-                    val newInit = CaptionParser.getInitials(newClean)
-                    TranscriptRepository.db.renameSpeakerInSession(
-                        TranscriptRepository.currentSessionId,
-                        oldClean,
-                        newClean,
-                        newInit
-                    )
-                    TranscriptRepository.items = TranscriptRepository.db.getSessionItems(TranscriptRepository.currentSessionId)
-                    refreshItemsView()
+                    uiScope.launch {
+                        withContext(Dispatchers.IO) {
+                            TranscriptRepository.renameSpeakerInCurrentSession(oldClean, newClean)
+                        }
+                        if (selectedSpeakerFilter == oldClean) {
+                            selectedSpeakerFilter = newClean
+                        }
+                        refreshItemsView(forceScrollToBottom = false)
+                    }
                 }
             }
             .setNegativeButton("Batal", null)
@@ -897,17 +1239,18 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
     }
 
     // =========================================================================
-    // EKSPOR TRANSKRIP (.MD & .TXT) — IDENTIK DENGAN DESKTOP v5.0
+    // EKSPOR & BAGIKAN TRANSKRIP (.MD & .TXT)
     // =========================================================================
     private fun formatAsTxt(): String {
-        val fmt = SimpleDateFormat("dd-MM-yyyy HH:mm:ss", Locale.getDefault())
+        val fmt = DateTimeFormatter.ofPattern("dd-MM-yyyy HH:mm:ss", Locale.getDefault())
+        val snapshot = TranscriptRepository.getItemsSnapshot()
         val sb = StringBuilder()
         sb.appendLine("TRANSKRIP ZOOM MEETING — ${TranscriptRepository.currentSessionTitle}")
-        sb.appendLine("Waktu Ekspor : ${fmt.format(Date())}")
-        sb.appendLine("Total Item   : ${TranscriptRepository.items.size} item caption")
+        sb.appendLine("Waktu Ekspor : ${LocalDateTime.now().format(fmt)}")
+        sb.appendLine("Total Item   : ${snapshot.size} item caption")
         sb.appendLine("=".repeat(56))
         sb.appendLine()
-        TranscriptRepository.items.forEachIndexed { idx, item ->
+        snapshot.forEachIndexed { idx, item ->
             sb.appendLine("[#${idx + 1} | ${item.timestamp}] ${item.speaker}:")
             sb.appendLine(item.text)
             sb.appendLine()
@@ -916,50 +1259,68 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
     }
 
     private fun formatAsMd(): String {
-        val fmt = SimpleDateFormat("dd MMM yyyy, HH:mm:ss", Locale.getDefault())
+        val fmt = DateTimeFormatter.ofPattern("dd MMM yyyy, HH:mm:ss", Locale.getDefault())
+        val snapshot = TranscriptRepository.getItemsSnapshot()
         val sb = StringBuilder()
-        sb.appendLine("# 📝 ${TranscriptRepository.currentSessionTitle}
-")
-        sb.appendLine("> **Waktu Ekspor:** ${fmt.format(Date())}  ")
-        sb.appendLine("> **Total Item Caption:** ${TranscriptRepository.items.size} item
-")
+        sb.appendLine("# 📝 ${TranscriptRepository.currentSessionTitle}")
+        sb.appendLine()
+        sb.appendLine("> **Waktu Ekspor:** ${LocalDateTime.now().format(fmt)}  ")
+        sb.appendLine("> **Total Item Caption:** ${snapshot.size} item")
+        sb.appendLine()
 
         val stats = linkedMapOf<String, Pair<Int, Int>>()
-        for (item in TranscriptRepository.items) {
+        for (item in snapshot) {
             val cur = stats[item.speaker] ?: (0 to 0)
-            val wCount = if (item.text.isBlank()) 0 else item.text.trim().split(Regex("\\s+")).size
+            val wCount = if (item.text.isBlank()) 0 else item.text.trim().split(WHITESPACE_REGEX).size
             stats[item.speaker] = (cur.first + 1) to (cur.second + wCount)
         }
 
         if (stats.isNotEmpty()) {
-            sb.appendLine("## 👥 Ringkasan Partisipan
-")
+            sb.appendLine("## 👥 Ringkasan Partisipan")
+            sb.appendLine()
             sb.appendLine("| Pembicara | Jumlah Item Caption | Total Kata |")
             sb.appendLine("| :--- | :--- | :--- |")
             for ((spk, st) in stats) {
                 sb.appendLine("| **$spk** | ${st.first} item | ${st.second} kata |")
             }
-            sb.appendLine("
----
-")
+            sb.appendLine()
+            sb.appendLine("---")
+            sb.appendLine()
         }
 
-        sb.appendLine("## 💬 Daftar Item Caption
-")
-        TranscriptRepository.items.forEachIndexed { idx, item ->
+        sb.appendLine("## 💬 Daftar Item Caption")
+        sb.appendLine()
+        snapshot.forEachIndexed { idx, item ->
             sb.appendLine("### #${idx + 1} · `${item.timestamp}` — **${item.speaker}**")
-            sb.appendLine("${item.text}
-")
+            sb.appendLine(item.text)
+            sb.appendLine()
         }
         return sb.toString()
     }
 
+    private fun shareTranscriptText() {
+        if (!TranscriptRepository.hasItems()) {
+            Toast.makeText(this, "Belum ada item caption untuk dibagikan.", Toast.LENGTH_SHORT).show()
+            return
+        }
+        try {
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_SUBJECT, TranscriptRepository.currentSessionTitle)
+                putExtra(Intent.EXTRA_TEXT, formatAsTxt())
+            }
+            startActivity(Intent.createChooser(shareIntent, "Bagikan Transkrip Meeting"))
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Tidak ada aplikasi tujuan untuk membagikan teks.", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     private fun startExportDocument(isMarkdown: Boolean) {
-        if (TranscriptRepository.items.isEmpty()) {
+        if (!TranscriptRepository.hasItems()) {
             Toast.makeText(this, "Belum ada item caption untuk disimpan.", Toast.LENGTH_SHORT).show()
             return
         }
-        val ts = SimpleDateFormat("yyyy-MM-dd_HHmm", Locale.getDefault()).format(Date())
+        val ts = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd_HHmm", Locale.getDefault()))
         val ext = if (isMarkdown) "md" else "txt"
         val mime = if (isMarkdown) "text/markdown" else "text/plain"
         val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -967,8 +1328,12 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             type = mime
             putExtra(Intent.EXTRA_TITLE, "transkrip_$ts.$ext")
         }
-        @Suppress("DEPRECATION")
-        startActivityForResult(intent, if (isMarkdown) REQ_EXPORT_MD else REQ_EXPORT_TXT)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, if (isMarkdown) REQ_EXPORT_MD else REQ_EXPORT_TXT)
+        } catch (_: ActivityNotFoundException) {
+            Toast.makeText(this, "Pemilih file penyimpanan tidak tersedia di perangkat ini.", Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun copyToClipboard(text: String) {
@@ -986,11 +1351,11 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         timestamp: String,
         itemsChanged: Boolean
     ) {
-        lblLivePreview.text = "🟢 Terbaca Real-Time [$sourceLabel · $timestamp] — $previewSpeaker:\n\"$previewText\""
+        lblLivePreview.text = "🟢 [$sourceLabel · $timestamp] $previewSpeaker:\n\"$previewText\""
         floatingMiniWindow?.updateLiveCaption(previewSpeaker, previewText, timestamp)
         if (itemsChanged) {
-            refreshItemsView()
-            refreshHistorySidebar()
+            refreshItemsView(forceScrollToBottom = false)
+            refreshHistorySidebar(debounceMs = 450L)
         }
     }
 
@@ -1000,6 +1365,182 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
 
     override fun onCaptureRectChanged(newRect: CaptureRect) {
         lblRectInfo.text = formatRectLabel(newRect)
-        lblMonStatus.text = "✅ TEMPAT CAPTION TERKUNCI (${newRect.w}×${newRect.h} px) — REAL-TIME AKTIF"
+        lblMonStatus.text = "✅ AREA CAPTION TERKUNCI (${newRect.w}×${newRect.h} px)"
     }
+
+    override fun onEngineStatusChanged() {
+        updateEngineStatusLabel()
+    }
+
+    // =========================================================================
+    // RECYCLERVIEW ADAPTERS (DIFFUTIL)
+    // =========================================================================
+    private inner class SessionListAdapter(
+        private val onSessionSelected: (SessionRecord) -> Unit
+    ) : ListAdapter<SessionUiItem, SessionListAdapter.SessionVH>(SESSION_DIFF) {
+
+        inner class SessionVH(
+            val card: LinearLayout,
+            val titleView: TextView,
+            val metaView: TextView
+        ) : RecyclerView.ViewHolder(card)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SessionVH {
+            val card = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(8), dp(10), dp(8))
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+            val titleView = TextView(parent.context).apply {
+                textSize = 12.5f
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            val metaView = TextView(parent.context).apply {
+                textSize = 10.5f
+                setTextColor(Color.parseColor("#94A3B8"))
+                setPadding(0, dp(2), 0, 0)
+            }
+            card.addView(titleView)
+            card.addView(metaView)
+            return SessionVH(card, titleView, metaView)
+        }
+
+        override fun onBindViewHolder(holder: SessionVH, position: Int) {
+            val uiItem = getItem(position)
+            val ses = uiItem.record
+            val isCurrent = uiItem.isActive
+            val marker = if (isCurrent) "🟢" else "📄"
+            holder.titleView.text = "$marker ${ses.title}"
+            holder.titleView.setTextColor(Color.parseColor(if (isCurrent) "#FFFFFF" else "#E2E8F0"))
+            holder.metaView.text = "${ses.itemCount} item · ${ses.wordCount} kata · ${ses.updatedAt.takeLast(8)}"
+            holder.card.background = if (isCurrent) {
+                roundedBg("#312E81", dp(8).toFloat(), "#6366F1", dp(1).coerceAtLeast(2))
+            } else {
+                roundedBg("#111827", dp(8).toFloat(), "#1E293B", 1)
+            }
+            holder.card.setOnClickListener { onSessionSelected(ses) }
+        }
+    }
+
+    private inner class CaptionListAdapter(
+        private val onItemClick: (CaptionItem) -> Unit
+    ) : ListAdapter<IndexedCaptionItem, CaptionListAdapter.CaptionVH>(CAPTION_DIFF) {
+
+        private val palette = listOf(
+            "#4F46E5", "#DB2777", "#059669", "#D97706", "#0891B2", "#7C3AED", "#DC2626"
+        )
+
+        inner class CaptionVH(
+            val card: LinearLayout,
+            val avatarView: TextView,
+            val headerView: TextView,
+            val timeView: TextView,
+            val bodyView: TextView
+        ) : RecyclerView.ViewHolder(card)
+
+        override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): CaptionVH {
+            val card = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.TOP
+                background = roundedBg("#111827", dp(10).toFloat(), "#1E293B", 1)
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                layoutParams = RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(6) }
+            }
+
+            val avatarView = TextView(parent.context).apply {
+                gravity = Gravity.CENTER
+                setTextColor(Color.WHITE)
+                textSize = 11f
+                setTypeface(typeface, Typeface.BOLD)
+                layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+                    rightMargin = dp(10)
+                    topMargin = dp(2)
+                }
+            }
+
+            val contentCol = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+
+            val metaRow = LinearLayout(parent.context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            val headerView = TextView(parent.context).apply {
+                setTextColor(Color.parseColor("#93C5FD"))
+                textSize = 12f
+                setTypeface(typeface, Typeface.BOLD)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val timeView = TextView(parent.context).apply {
+                setTextColor(Color.parseColor("#64748B"))
+                textSize = 10.5f
+                typeface = Typeface.MONOSPACE
+            }
+            metaRow.addView(headerView)
+            metaRow.addView(timeView, marginStartParams(dp(8)))
+
+            val bodyView = TextView(parent.context).apply {
+                setTextColor(Color.parseColor("#F1F5F9"))
+                textSize = 13f
+                setPadding(0, dp(3), 0, 0)
+            }
+
+            contentCol.addView(metaRow)
+            contentCol.addView(bodyView)
+            card.addView(avatarView)
+            card.addView(contentCol)
+
+            return CaptionVH(card, avatarView, headerView, timeView, bodyView)
+        }
+
+        override fun onBindViewHolder(holder: CaptionVH, position: Int) {
+            val wrapped = getItem(position)
+            val item = wrapped.item
+            val colorIdx = (item.speaker.hashCode() and 0x7FFFFFFF) % palette.size
+            holder.avatarView.text = item.initials
+            holder.avatarView.background = roundedBg(palette[colorIdx], dp(8).toFloat())
+            holder.headerView.text = "#${wrapped.displayIndex} · ${item.speaker}"
+            holder.timeView.text = item.timestamp
+            holder.bodyView.text = item.text
+            holder.card.setOnClickListener { onItemClick(item) }
+        }
+    }
+}
+
+private data class SessionUiItem(
+    val record: SessionRecord,
+    val isActive: Boolean
+)
+
+private data class IndexedCaptionItem(
+    val displayIndex: Int,
+    val item: CaptionItem
+)
+
+private val SESSION_DIFF = object : DiffUtil.ItemCallback<SessionUiItem>() {
+    override fun areItemsTheSame(oldItem: SessionUiItem, newItem: SessionUiItem): Boolean =
+        oldItem.record.id == newItem.record.id
+
+    override fun areContentsTheSame(oldItem: SessionUiItem, newItem: SessionUiItem): Boolean =
+        oldItem == newItem
+}
+
+private val CAPTION_DIFF = object : DiffUtil.ItemCallback<IndexedCaptionItem>() {
+    override fun areItemsTheSame(oldItem: IndexedCaptionItem, newItem: IndexedCaptionItem): Boolean =
+        oldItem.item.id == newItem.item.id
+
+    override fun areContentsTheSame(oldItem: IndexedCaptionItem, newItem: IndexedCaptionItem): Boolean =
+        oldItem == newItem
 }

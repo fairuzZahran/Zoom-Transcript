@@ -11,7 +11,8 @@ import kotlin.math.min
 /**
  * Port 1:1 dari `auto_snap_caption_box` dan `preprocess_caption_image_for_ocr` di `app_desktop.py`.
  * - Mendeteksi batas ke-4 sisi kotak caption Zoom saat pengguna menyentuh layar 1x.
- * - Mengubah gambar potongan caption menjadi teks HITAM TAJAM di atas latar PUTIH MURNI (2.5x Upscale).
+ * - Mengubah gambar potongan caption menjadi teks HITAM TAJAM di atas latar PUTIH MURNI (2.2x Upscale).
+ * - Membebaskan seluruh bitmap perantara (`.recycle()`) untuk mencegah kebocoran memori.
  */
 object CaptionImagePreprocessor {
 
@@ -128,16 +129,45 @@ object CaptionImagePreprocessor {
         }
 
         return CaptureRect(
-            x = leftX,
-            y = topY,
-            w = max(240, rightX - leftX),
-            h = max(80, botY - topY)
+            x = leftX.coerceIn(0, max(0, sw - 240)),
+            y = topY.coerceIn(0, max(0, sh - 80)),
+            w = max(240, rightX - leftX).coerceAtMost(sw - leftX.coerceIn(0, max(0, sw - 240))),
+            h = max(80, botY - topY).coerceAtMost(sh - topY.coerceIn(0, max(0, sh - 80)))
         )
     }
 
     /**
+     * Menghitung fingerprint cepat (sampling grid) dari potongan bitmap untuk mendeteksi
+     * apakah konten kotak caption berubah sejak tick sebelumnya (menghemat CPU & baterai).
+     */
+    fun computeFastFingerprint(bmp: Bitmap): Long {
+        val w = bmp.width
+        val h = bmp.height
+        val stepX = max(1, w / 32)
+        val stepY = max(1, h / 12)
+        var hash = -3750763034362895579L // FNV-1a offset basis
+        var y = 0
+        while (y < h) {
+            var x = 0
+            while (x < w) {
+                val px = bmp.getPixel(x, y)
+                // Kuantisasi kasar agar noise kompresi minor tidak memicu false-change
+                val r = (Color.red(px) shr 4) and 0x0F
+                val g = (Color.green(px) shr 4) and 0x0F
+                val b = (Color.blue(px) shr 4) and 0x0F
+                val quantized = (r shl 8) or (g shl 4) or b
+                hash = (hash xor quantized.toLong()) * 1099511628211L
+                x += stepX
+            }
+            y += stepY
+        }
+        return hash
+    }
+
+    /**
      * Memfilter latar gelap/maroon & avatar berwarna menjadi putih murni dan mengubah huruf
-     * caption menjadi hitam tajam beresolusi tinggi (2.0x - 2.5x Upscale).
+     * caption menjadi hitam tajam beresolusi tinggi (2.2x Upscale).
+     * Juga mendukung teks caption terang berwarna (mis. kuning/cyan kustomisasi Zoom).
      */
     fun preprocessCaptionBitmapForOcr(srcBmp: Bitmap): Bitmap {
         val cw = srcBmp.width
@@ -161,9 +191,11 @@ object CaptionImagePreprocessor {
                 val b = Color.blue(px)
                 val maxC = max(r, max(g, b))
                 val minC = min(r, min(g, b))
-                // Ambil piksel terang netral (putih/abu terang teks caption), buang warna kulit avatar/maroon
-                if (maxC >= 115 && (maxC - minC) <= 48) {
-                    val lum = (r * 299 + g * 587 + b * 114) / 1000
+                val lum = (r * 299 + g * 587 + b * 114) / 1000
+                // Ambil piksel teks putih/abu terang ATAU teks warna terang (kuning/cyan, lum >= 185)
+                val isNeutralLightText = maxC >= 115 && (maxC - minC) <= 48
+                val isBrightColoredCaptionText = lum >= 185 && maxC >= 200
+                if (isNeutralLightText || isBrightColoredCaptionText) {
                     val inv = 255 - lum
                     val bin = when {
                         inv < 120 -> 0
@@ -190,12 +222,17 @@ object CaptionImagePreprocessor {
         val scaledW = max(100, (cw * 2.2).toInt())
         val scaledH = max(40, (ch * 2.2).toInt())
         val scaled = Bitmap.createScaledBitmap(cleanBase, scaledW, scaledH, true)
+        if (scaled !== cleanBase) {
+            cleanBase.recycle()
+        }
 
         // Tambahkan border putih 20px di sekeliling gambar agar OCR tidak memotong huruf tepi
         val bordered = Bitmap.createBitmap(scaledW + 40, scaledH + 40, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(bordered)
         canvas.drawColor(Color.WHITE)
         canvas.drawBitmap(scaled, 20f, 20f, Paint(Paint.FILTER_BITMAP_FLAG))
+        scaled.recycle()
+
         return bordered
     }
 }

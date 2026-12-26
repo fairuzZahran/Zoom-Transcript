@@ -17,43 +17,75 @@ data class ParsedCaption(
 )
 
 /**
- * Port 1:1 dari fungsi-fungsi parser & deduplikasi cerdas di `app_desktop.py`:
- * - `get_initials`
- * - `clean_ocr_line_text`
- * - `normalize_for_match`
- * - `is_same_evolving_utterance`
- * - `parse_ocr_lines_to_items`
+ * Port 1:1 dari fungsi-fungsi parser & deduplikasi cerdas di `app_desktop.py`,
+ * ditingkatkan dengan dukungan karakter Unicode penuh (code-point safe), proteksi
+ * timestamp berkolon, dan batas kompleksitas Levenshtein agar aman terhadap payload besar.
  */
 object CaptionParser {
 
+    private const val MAX_LEVENSHTEIN_LEN = 320
+    private const val SIMILARITY_THRESHOLD = 0.58
+
     private val EXCLUDED_INITIAL_WORDS = setOf(
-        "DI", "KE", "YA", "IA", "NI", "TU", "SI", "OH", "IN", "OK"
+        "DI", "KE", "YA", "IA", "NI", "TU", "SI", "OH", "IN", "OK",
+        "TO", "OF", "AT", "BY", "OR", "IF", "IS", "IT", "WE", "HE", "NO", "SO", "UP"
     )
+
+    private val LEADING_NOISE_REGEX = Regex("^[^\\p{L}\\p{N}\"“‘(]+")
+    private val TRAILING_NOISE_REGEX = Regex("[^\\p{L}\\p{N}.?!,\"'”’)%]+$")
+    private val NON_WORD_REGEX = Regex("[^\\p{L}\\p{N}\\s]")
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
 
     fun getInitials(name: String?): String {
         val clean = (name ?: "").trim()
         if (clean.isEmpty()) return "P"
-        if (clean.length <= 3 && clean.all { it.isLetterOrDigit() }) {
-            return clean.uppercase(Locale.getDefault())
+
+        // Ekstrak hanya token alfanumerik (aman terhadap emoji / surrogate pair UTF-16)
+        val tokens = clean.split(MULTI_SPACE_REGEX).mapNotNull { token ->
+            val lettersOrDigits = buildString {
+                var i = 0
+                while (i < token.length) {
+                    val cp = token.codePointAt(i)
+                    if (Character.isLetterOrDigit(cp)) {
+                        appendCodePoint(cp)
+                    }
+                    i += Character.charCount(cp)
+                }
+            }
+            lettersOrDigits.ifEmpty { null }
         }
-        val parts = clean.split(Regex("\\s+")).filter { it.isNotEmpty() }
-        if (parts.size >= 2) {
-            return "${parts[0].first()}${parts[1].first()}".uppercase(Locale.getDefault())
+
+        if (tokens.isEmpty()) return "P"
+        if (tokens.size == 1) {
+            val single = tokens[0]
+            val cpCount = single.codePointCount(0, single.length)
+            if (cpCount <= 3) {
+                return single.uppercase(Locale.getDefault())
+            }
+            return takeCodePoints(single, 2).uppercase(Locale.getDefault())
         }
-        return clean.take(2).uppercase(Locale.getDefault())
+        val first = takeCodePoints(tokens[0], 1)
+        val second = takeCodePoints(tokens[1], 1)
+        return (first + second).uppercase(Locale.getDefault())
+    }
+
+    private fun takeCodePoints(str: String, count: Int): String {
+        if (str.isEmpty() || count <= 0) return ""
+        val endIdx = str.offsetByCodePoints(0, min(count, str.codePointCount(0, str.length)))
+        return str.substring(0, endIdx)
     }
 
     fun cleanOcrLineText(text: String?): String {
         if (text.isNullOrBlank()) return ""
-        var cleaned = text.replace(Regex("^[^a-zA-Z0-9\"]+"), "").trim()
-        cleaned = cleaned.replace(Regex("[^a-zA-Z0-9.?!,\"'\\)]+$"), "").trim()
-        return cleaned.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+        var cleaned = text.replace(LEADING_NOISE_REGEX, "").trim()
+        cleaned = cleaned.replace(TRAILING_NOISE_REGEX, "").trim()
+        return cleaned.split(MULTI_SPACE_REGEX).filter { it.isNotEmpty() }.joinToString(" ")
     }
 
     fun normalizeForMatch(text: String?): String {
         if (text.isNullOrBlank()) return ""
-        val cleaned = text.lowercase(Locale.getDefault()).replace(Regex("[^\\w\\s]"), " ")
-        return cleaned.split(Regex("\\s+")).filter { it.isNotEmpty() }.joinToString(" ")
+        val cleaned = text.lowercase(Locale.getDefault()).replace(NON_WORD_REGEX, " ")
+        return cleaned.split(MULTI_SPACE_REGEX).filter { it.isNotEmpty() }.joinToString(" ")
     }
 
     /**
@@ -69,14 +101,18 @@ object CaptionParser {
         val oldWords = nOld.split(" ")
         val newWords = nNew.split(" ")
 
-        if (oldWords.size >= 2 && newWords.size >= 2 && oldWords.take(2) == newWords.take(2)) {
+        // Hanya anggap prefix sama jika minimal 3 kata cocok, atau 2 kata saat kalimat masih pendek (<= 5 kata)
+        if (oldWords.size >= 3 && newWords.size >= 3 && oldWords.take(3) == newWords.take(3)) {
             return true
         }
-        if (oldWords.size <= 2 && oldWords.first() == newWords.first()) {
+        if (oldWords.size in 2..5 && newWords.size >= 2 && oldWords.take(2) == newWords.take(2)) {
+            return true
+        }
+        if (oldWords.size <= 2 && oldWords.first() == newWords.first() && oldWords.first().length >= 3) {
             return true
         }
 
-        if (similarityRatio(nOld, nNew) >= 0.55) {
+        if (similarityRatio(nOld, nNew) >= SIMILARITY_THRESHOLD) {
             return true
         }
 
@@ -93,8 +129,15 @@ object CaptionParser {
     private fun similarityRatio(s1: String, s2: String): Double {
         val maxLen = max(s1.length, s2.length)
         if (maxLen == 0) return 1.0
-        val dist = levenshteinDistance(s1, s2)
-        return (maxLen - dist).toDouble() / maxLen.toDouble()
+        val minLen = min(s1.length, s2.length)
+        // Short-circuit cepat: jika rasio panjang saja < threshold, mustahil mencapai threshold
+        if (minLen.toDouble() / maxLen.toDouble() < SIMILARITY_THRESHOLD) return 0.0
+
+        val a = if (s1.length > MAX_LEVENSHTEIN_LEN) s1.take(MAX_LEVENSHTEIN_LEN) else s1
+        val b = if (s2.length > MAX_LEVENSHTEIN_LEN) s2.take(MAX_LEVENSHTEIN_LEN) else s2
+        val boundedMax = max(a.length, b.length)
+        val dist = levenshteinDistance(a, b)
+        return (boundedMax - dist).toDouble() / boundedMax.toDouble()
     }
 
     private fun levenshteinDistance(lhs: CharSequence, rhs: CharSequence): Int {
@@ -116,6 +159,14 @@ object CaptionParser {
             newCost = swap
         }
         return cost[lhsLen]
+    }
+
+    private fun isSelfUiNoise(text: String): Boolean {
+        return "Zoom Caption Transcriber" in text ||
+            "Zoom Transcriber" in text ||
+            "Bidik Langsung" in text ||
+            "Bidik 1x Sentuh" in text ||
+            "Transcriber Live" in text
     }
 
     /**
@@ -145,10 +196,10 @@ object CaptionParser {
             val firstWord = words.firstOrNull() ?: ""
             val startsWithInitials = (
                 words.size >= 2 &&
-                firstWord.length == 2 &&
-                firstWord.all { it.isUpperCase() && it.isLetter() } &&
-                firstWord !in EXCLUDED_INITIAL_WORDS
-            )
+                    firstWord.length == 2 &&
+                    firstWord.all { it.isUpperCase() && it.isLetter() } &&
+                    firstWord !in EXCLUDED_INITIAL_WORDS
+                )
 
             if (gap > avgH * 0.85 || startsWithInitials) {
                 blocks.add(curBlock)
@@ -170,11 +221,12 @@ object CaptionParser {
             if (block.size >= 2) {
                 val firstTxt = block[0].text
                 val firstWords = firstTxt.split(" ")
-                val hasPunct = firstTxt.any { it in charArrayOf('.', '?', '!', ',') }
+                val hasPunct = firstTxt.any { it in charArrayOf('.', '?', '!', ',', ':') }
                 if (
                     firstWords.size in 1..4 &&
                     firstTxt.length <= 32 &&
                     !hasPunct &&
+                    firstTxt.any { it.isLetter() } &&
                     block[0].h <= block[1].h * 1.15
                 ) {
                     speaker = firstTxt
@@ -184,18 +236,26 @@ object CaptionParser {
 
             var fullText = cleanOcrLineText(textLines.joinToString(" ") { it.text })
             if (fullText.length < 2) continue
-            if ("Zoom Caption Transcriber" in fullText || "Bidik Langsung" in fullText) continue
+            if (isSelfUiNoise(fullText)) continue
 
-            // Cek pola "Nama: Kalimat"
-            val colonIdx = fullText.take(30).indexOf(':')
-            if (colonIdx > 1) {
-                val spkCand = fullText.substring(0, colonIdx).trim()
-                val rem = fullText.substring(colonIdx + 1).trim()
-                if (spkCand.length in 2..28 && rem.isNotEmpty()) {
-                    speaker = spkCand
-                    fullText = rem
+            // Cek pola "Nama: Kalimat" hanya jika pembicara belum terdeteksi dari header dan bukan timestamp (mis. "10:30")
+            if (speaker == "Pembicara") {
+                val colonIdx = fullText.take(30).indexOf(':')
+                if (colonIdx > 1) {
+                    val spkCand = fullText.substring(0, colonIdx).trim()
+                    val rem = fullText.substring(colonIdx + 1).trim()
+                    if (
+                        spkCand.length in 2..28 &&
+                        spkCand.any { it.isLetter() } &&
+                        rem.isNotEmpty()
+                    ) {
+                        speaker = spkCand
+                        fullText = rem
+                    }
                 }
-            } else if (speaker == "Pembicara") {
+            }
+
+            if (speaker == "Pembicara") {
                 val tokens = fullText.split(" ", limit = 2)
                 if (
                     tokens.size == 2 &&
