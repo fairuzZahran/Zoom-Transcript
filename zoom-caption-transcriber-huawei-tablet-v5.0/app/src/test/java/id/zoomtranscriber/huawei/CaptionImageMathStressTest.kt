@@ -1,6 +1,7 @@
 package id.zoomtranscriber.huawei
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -314,5 +315,18 @@ class CaptionImageMathStressTest {
             assertTrue("Width $outW out of safe bounds for ($inW, $inH)", outW in 100..2048)
             assertTrue("Height $outH out of safe bounds for ($inW, $inH)", outH in 40..1024)
         }
+    }
+
+    @Test
+    fun isRectOverlapping_splitScreenSelfOcrExclusion() {
+        val leftAppWindow = CaptureRect(0, 0, 1280, 1600)
+        val zoomRightCaption = CaptureRect(1340, 1300, 1100, 200)
+        val selfLeftCaption = CaptureRect(100, 1200, 900, 220)
+        val straddlingHalf = CaptureRect(900, 1300, 700, 200) // 380/700 = 54% overlap
+
+        assertFalse(CaptionImageMath.isRectOverlapping(zoomRightCaption, leftAppWindow, 0.35))
+        assertTrue(CaptionImageMath.isRectOverlapping(selfLeftCaption, leftAppWindow, 0.35))
+        assertTrue(CaptionImageMath.isRectOverlapping(straddlingHalf, leftAppWindow, 0.35))
+        assertFalse(CaptionImageMath.isRectOverlapping(CaptureRect(0, 0, 0, 100), leftAppWindow, 0.35))
     }
 }

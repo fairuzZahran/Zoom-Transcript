@@ -521,6 +521,7 @@ class ScreenCaptureOcrService : Service() {
     private fun shouldRunOcrTick(): Boolean {
         if (!TranscriptRepository.isRecording) return false
         if (!isScreenInteractive || !isCapturedContentVisible) return false
+        if (TranscriptRepository.shouldSkipSelfOcr(TranscriptRepository.captureRect)) return false
         return true
     }
 
@@ -594,6 +595,7 @@ class ScreenCaptureOcrService : Service() {
 
     private fun performSingleOcrTick(forceScan: Boolean) {
         if (isDestroyed.get()) return
+        if (TranscriptRepository.shouldSkipSelfOcr(TranscriptRepository.captureRect)) return
         if (!ocrInFlight.compareAndSet(false, true)) return
 
         var handedOffToMlKit = false

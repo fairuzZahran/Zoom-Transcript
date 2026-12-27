@@ -263,6 +263,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
 
     override fun onResume() {
         super.onResume()
+        reportMainWindowVisibility(foreground = true)
         val blurNow = GlassCapabilities.isNativeBlurSupported(this)
         if (blurNow != isNativeBlur) {
             isNativeBlur = blurNow
@@ -272,9 +273,39 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         updateDynamicPillStatus()
     }
 
+    override fun onPause() {
+        reportMainWindowVisibility(foreground = false)
+        super.onPause()
+    }
+
     override fun onStop() {
+        reportMainWindowVisibility(foreground = false)
         dynamicPulseDot.setAnimating(false)
         super.onStop()
+    }
+
+    private fun reportMainWindowVisibility(foreground: Boolean) {
+        if (!foreground) {
+            TranscriptRepository.setMainActivityVisibility(
+                foreground = false,
+                multiWindow = false,
+                windowRect = null
+            )
+            return
+        }
+        val multiWindow = isInMultiWindowMode
+        val loc = IntArray(2)
+        val rect = if (::rootFrame.isInitialized && rootFrame.width > 0 && rootFrame.height > 0) {
+            rootFrame.getLocationOnScreen(loc)
+            CaptureRect(loc[0], loc[1], rootFrame.width, rootFrame.height)
+        } else {
+            null
+        }
+        TranscriptRepository.setMainActivityVisibility(
+            foreground = true,
+            multiWindow = multiWindow,
+            windowRect = rect
+        )
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -374,15 +405,16 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         val imeVisible = insetImeBottomPx > insetBottomPx + dp(40)
         bottomDockContainer.visibility = if (imeVisible) View.GONE else View.VISIBLE
 
+        // bottomDockContainer memiliki padding internal 16dp agar bayangan kaca tidak terpotong kotak di Light Mode
         val bottomDockLp = bottomDockContainer.layoutParams as FrameLayout.LayoutParams
-        bottomDockLp.bottomMargin = insetBottomPx + dp(14)
+        bottomDockLp.bottomMargin = max(0, insetBottomPx - dp(2))
         bottomDockContainer.layoutParams = bottomDockLp
 
         val jumpLp = jumpLatestPill.layoutParams as FrameLayout.LayoutParams
-        jumpLp.bottomMargin = max(insetBottomPx + dp(82), insetImeBottomPx + dp(16))
+        jumpLp.bottomMargin = max(insetBottomPx + dp(94), insetImeBottomPx + dp(16))
         jumpLatestPill.layoutParams = jumpLp
 
-        val listBottomPad = if (imeVisible) insetImeBottomPx + dp(24) else insetBottomPx + dp(104)
+        val listBottomPad = if (imeVisible) insetImeBottomPx + dp(24) else insetBottomPx + dp(116)
         itemsRecyclerView.setPadding(
             if (wide) dp(28) else dp(16),
             dp(8),
@@ -390,6 +422,9 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             listBottomPad
         )
         emptyStateWrap.setPadding(dp(32), dp(24), dp(32), listBottomPad)
+        if (TranscriptRepository.isMainActivityForeground) {
+            rootFrame.post { reportMainWindowVisibility(foreground = true) }
+        }
     }
 
     private fun requestNotificationPermissionIfNeeded() {
@@ -505,11 +540,15 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
 
         // ── RIGHT PANE / FULL PHONE: OPEN BORDERLESS EDITORIAL CANVAS ──
         rightCanvasFrame = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
         }
 
         val mainCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -518,12 +557,16 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
 
         topHeaderWrap = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
             setPadding(dp(18), dp(6), dp(18), dp(6))
         }
 
         phoneTopRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -531,7 +574,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
         tvSessionTitle = TextView(this).apply {
             text = TranscriptRepository.currentSessionTitle
-            textSize = 22f
+            textSize = 21f
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -543,8 +586,8 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         btnHistoryCircle = GlassComponents.createGlassCircleButton(
             context = this,
             iconType = GlassIconType.HISTORY,
-            sizeDp = 40,
-            iconSizeDp = 18,
+            sizeDp = 44,
+            iconSizeDp = 20,
             isDark = isDarkMode,
             nativeBlur = isNativeBlur,
             contentDescriptionText = "Riwayat Sesi"
@@ -553,8 +596,8 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         btnThemeCircle = GlassComponents.createGlassCircleButton(
             context = this,
             iconType = if (isDarkMode) GlassIconType.SUN else GlassIconType.MOON,
-            sizeDp = 40,
-            iconSizeDp = 18,
+            sizeDp = 44,
+            iconSizeDp = 20,
             isDark = isDarkMode,
             nativeBlur = isNativeBlur,
             contentDescriptionText = "Ganti Tema Terang atau Gelap"
@@ -563,8 +606,8 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         btnPipCircle = GlassComponents.createGlassCircleButton(
             context = this,
             iconType = GlassIconType.PIP_OVERLAY,
-            sizeDp = 40,
-            iconSizeDp = 18,
+            sizeDp = 44,
+            iconSizeDp = 20,
             isDark = isDarkMode,
             nativeBlur = isNativeBlur,
             contentDescriptionText = "Jendela Mengambang"
@@ -572,14 +615,16 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
 
         phoneTopRow.addView(tvSessionTitle)
         phoneTopRow.addView(btnHistoryCircle)
-        phoneTopRow.addView(btnThemeCircle, marginStart(dp(8)))
-        phoneTopRow.addView(btnPipCircle, marginStart(dp(8)))
+        phoneTopRow.addView(btnThemeCircle, withLeftMargin(btnThemeCircle, dp(8)))
+        phoneTopRow.addView(btnPipCircle, withLeftMargin(btnPipCircle, dp(8)))
         topHeaderWrap.addView(phoneTopRow)
 
         // Dynamic Island / Live Pill Row (diberi weight agar tidak pernah mendorong tombol Theme/PiP keluar layar)
         dynamicPillRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
+            clipChildren = false
+            clipToPadding = false
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -591,8 +636,8 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             gravity = Gravity.CENTER_VERTICAL
             isClickable = true
             isFocusable = true
-            elevation = dpF(6f)
-            setPadding(dp(12), dp(8), dp(14), dp(8))
+            elevation = dpF(5f)
+            setPadding(dp(14), dp(10), dp(14), dp(10))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setOnClickListener { openCaptureControlSheet() }
         }
@@ -603,7 +648,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
         tvDynamicStatus = TextView(this).apply {
             text = "Siap Merekam · Ketuk Play"
-            textSize = 13f
+            textSize = 13.5f
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -611,10 +656,10 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
         tvDynamicMeta = TextView(this).apply {
             text = "Auto-Caption"
-            textSize = 11f
+            textSize = 11.5f
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
-            setPadding(dp(8), dp(3), dp(8), dp(3))
+            setPadding(dp(9), dp(4), dp(9), dp(4))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
@@ -628,8 +673,8 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         btnTabletThemeCircle = GlassComponents.createGlassCircleButton(
             context = this,
             iconType = if (isDarkMode) GlassIconType.SUN else GlassIconType.MOON,
-            sizeDp = 40,
-            iconSizeDp = 18,
+            sizeDp = 44,
+            iconSizeDp = 20,
             isDark = isDarkMode,
             nativeBlur = isNativeBlur,
             contentDescriptionText = "Ganti Tema"
@@ -638,16 +683,16 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         btnTabletPipCircle = GlassComponents.createGlassCircleButton(
             context = this,
             iconType = GlassIconType.PIP_OVERLAY,
-            sizeDp = 40,
-            iconSizeDp = 18,
+            sizeDp = 44,
+            iconSizeDp = 20,
             isDark = isDarkMode,
             nativeBlur = isNativeBlur,
             contentDescriptionText = "Jendela Mengambang"
         ) { toggleFloatingOverlay() }
 
         dynamicPillRow.addView(dynamicPill)
-        dynamicPillRow.addView(btnTabletThemeCircle, marginStart(dp(10)))
-        dynamicPillRow.addView(btnTabletPipCircle, marginStart(dp(8)))
+        dynamicPillRow.addView(btnTabletThemeCircle, withLeftMargin(btnTabletThemeCircle, dp(10)))
+        dynamicPillRow.addView(btnTabletPipCircle, withLeftMargin(btnTabletPipCircle, dp(8)))
         topHeaderWrap.addView(dynamicPillRow)
 
         searchBarWrap = LinearLayout(this).apply {
@@ -749,7 +794,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             gravity = Gravity.CENTER
         }
         tvEmptySubtitle = TextView(this).apply {
-            text = "Aktifkan Auto-Caption lalu tekan tombol Play di kanan bawah untuk mulai merekam — 100% kompatibel dengan TWS."
+            text = "Aplikasi membaca teks Live Caption (CC) di layar Zoom (bukan mikrofon) agar 100% lancar dengan TWS. Nyalakan Caption di Zoom lalu ketuk Play."
             textSize = 13.5f
             setLineSpacing(0f, 1.38f)
             gravity = Gravity.CENTER
@@ -778,15 +823,15 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            elevation = dpF(8f)
+            elevation = dpF(6f)
             isClickable = true
             isFocusable = true
-            setPadding(dp(12), dp(7), dp(14), dp(7))
+            setPadding(dp(14), dp(8), dp(16), dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { bottomMargin = dp(86) }
+            ).apply { bottomMargin = dp(96) }
             setOnClickListener {
                 val count = captionAdapter.itemCount
                 if (count > 0) {
@@ -808,27 +853,26 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         rightCanvasFrame.addView(jumpLatestPill)
 
         // ── FLOATING DETACHED iOS 26 BOTTOM LIQUID GLASS PILL DOCK + RECORD ORB ──
+        // Padding internal 16dp memberi ruang bayangan HWUI agar tidak pernah terpotong garis kotak di Light Mode
         bottomDockContainer = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_VERTICAL
             clipChildren = false
             clipToPadding = false
+            setPadding(dp(16), dp(14), dp(16), dp(16))
             layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply {
-                bottomMargin = dp(16)
-                leftMargin = dp(10)
-                rightMargin = dp(10)
-            }
+            )
         }
 
         bottomDockPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            elevation = dpF(12f)
-            setPadding(dp(6), dp(4), dp(6), dp(4))
+            elevation = dpF(6f)
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         dockBtnSearch = GlassComponents.createGlassDockItem(this, GlassIconType.SEARCH, "Cari", isDarkMode) {
             toggleSearchBar()
@@ -853,17 +897,17 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         bottomDockPill.addView(dockBtnExport)
 
         recordOrbButton = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(dp(56), dp(56)).apply {
+            layoutParams = LinearLayout.LayoutParams(dp(62), dp(62)).apply {
                 leftMargin = dp(10)
             }
-            elevation = dpF(12f)
+            elevation = dpF(6f)
             isClickable = true
             isFocusable = true
             contentDescription = "Mulai atau Jeda Perekaman"
             setOnClickListener { toggleRecording() }
         }
         recordOrbIcon = ImageView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            layoutParams = FrameLayout.LayoutParams(dp(25), dp(25), Gravity.CENTER)
         }
         recordOrbButton.addView(recordOrbIcon)
         GlassComponents.attachGlassPressMotion(recordOrbButton, 0.90f)
@@ -877,11 +921,25 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         return rootFrame
     }
 
-    private fun marginStart(px: Int): LinearLayout.LayoutParams {
-        return LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT
-        ).apply { leftMargin = px }
+    private fun withLeftMargin(view: View, px: Int): LinearLayout.LayoutParams {
+        val existing = view.layoutParams as? LinearLayout.LayoutParams
+        return if (existing != null) {
+            existing.apply { leftMargin = px }
+        } else {
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = px }
+        }
+    }
+
+    private fun applySoftGlassShadow(view: View, isDark: Boolean) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val spot = if (isDark) Color.argb(140, 0, 0, 0) else Color.argb(42, 15, 23, 42)
+            val ambient = if (isDark) Color.argb(90, 0, 0, 0) else Color.argb(22, 15, 23, 42)
+            view.outlineSpotShadowColor = spot
+            view.outlineAmbientShadowColor = ambient
+        }
     }
 
     // =========================================================================
@@ -974,6 +1032,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             isPill = true
         )
         jumpLatestPill.background = LiquidGlassDrawable.withRipple(this, jumpGlass, isDarkMode, isPill = true)
+        applySoftGlassShadow(jumpLatestPill, isDarkMode)
         ivJumpLatestIcon.setImageDrawable(
             GlassIcons.create(this, GlassIconType.ARROW_DOWN, 14, LiquidGlassTokens.textPrimary(isDarkMode), 1.8f)
         )
@@ -986,6 +1045,10 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             nativeBlur = isNativeBlur,
             isPill = true
         )
+        applySoftGlassShadow(bottomDockPill, isDarkMode)
+        applySoftGlassShadow(recordOrbButton, isDarkMode)
+        applySoftGlassShadow(dynamicPill, isDarkMode)
+        applySoftGlassShadow(sidebarPanel, isDarkMode)
         restyleDockItem(dockBtnSearch, GlassIconType.SEARCH)
         restyleDockItem(dockBtnSpeakers, GlassIconType.USERS)
         restyleDockItem(dockBtnCopy, GlassIconType.COPY)
@@ -1009,9 +1072,10 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             isPill = true
         )
         btn.background = LiquidGlassDrawable.withRipple(this, glass, isDarkMode, isPill = true)
+        applySoftGlassShadow(btn, isDarkMode)
         val tint = if (activeTint) LiquidGlassTokens.semanticCyan(isDarkMode) else LiquidGlassTokens.textPrimary(isDarkMode)
         val iv = btn.getChildAt(0) as? ImageView
-        iv?.setImageDrawable(GlassIcons.create(this, iconType, 18, tint, 1.75f))
+        iv?.setImageDrawable(GlassIcons.create(this, iconType, 20, tint, 1.8f))
     }
 
     private fun updatePipCircleVisual() {
@@ -1024,7 +1088,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         val iv = container.getChildAt(0) as? ImageView
         val tv = container.getChildAt(1) as? TextView
         iv?.setImageDrawable(
-            GlassIcons.create(this, iconType, 19, LiquidGlassTokens.textPrimary(isDarkMode), 1.65f)
+            GlassIcons.create(this, iconType, 22, LiquidGlassTokens.textPrimary(isDarkMode), 1.75f)
         )
         tv?.setTextColor(LiquidGlassTokens.textSecondary(isDarkMode))
     }
@@ -1032,10 +1096,7 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
     private fun applyResponsiveLayout() {
         val wide = isWideLayout()
         val (winW, _) = GlassCapabilities.getCurrentWindowSize(this)
-        val dockItemPadH = if (winW < dp(380)) dp(9) else dp(12)
-        listOf(dockBtnSearch, dockBtnSpeakers, dockBtnCopy, dockBtnShare, dockBtnExport).forEach {
-            it.setPadding(dockItemPadH, dp(8), dockItemPadH, dp(8))
-        }
+        val dockItems = listOf(dockBtnSearch, dockBtnSpeakers, dockBtnCopy, dockBtnShare, dockBtnExport)
 
         if (wide) {
             sidebarPanel.visibility = View.VISIBLE
@@ -1052,12 +1113,51 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             btnTabletPipCircle.visibility = View.VISIBLE
             val rightPaneW = winW - sidebarW - dp(44)
             dockBtnSpeakers.visibility = if (rightPaneW >= dp(430)) View.VISIBLE else View.GONE
+
+            // Tablet: kapsul dock terpusat proporsional dengan item lega
+            bottomDockContainer.layoutParams = (bottomDockContainer.layoutParams as FrameLayout.LayoutParams).apply {
+                width = ViewGroup.LayoutParams.WRAP_CONTENT
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            }
+            bottomDockPill.layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            dockItems.forEach {
+                it.layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+                it.minimumWidth = dp(68)
+                it.setPadding(dp(14), dp(10), dp(14), dp(10))
+            }
         } else {
             sidebarPanel.visibility = View.GONE
             phoneTopRow.visibility = View.VISIBLE
             btnTabletThemeCircle.visibility = View.GONE
             btnTabletPipCircle.visibility = View.GONE
             dockBtnSpeakers.visibility = View.GONE
+
+            // HP: kapsul dock penuh & besar agar Cari, Salin, Bagikan, Ekspor terbaca utuh dan mudah ditekan
+            bottomDockContainer.layoutParams = (bottomDockContainer.layoutParams as FrameLayout.LayoutParams).apply {
+                width = ViewGroup.LayoutParams.MATCH_PARENT
+                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            }
+            bottomDockPill.layoutParams = LinearLayout.LayoutParams(
+                0,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            val padH = if (winW < dp(360)) dp(4) else dp(6)
+            dockItems.forEach {
+                it.layoutParams = LinearLayout.LayoutParams(
+                    0,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    1f
+                )
+                it.minimumWidth = 0
+                it.setPadding(padH, dp(10), padH, dp(10))
+            }
         }
         updateDynamicPillStatus()
         applyInsetsPadding()
@@ -1128,9 +1228,9 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
             GlassIcons.create(
                 context = this,
                 type = if (rec) GlassIconType.PAUSE else GlassIconType.PLAY,
-                sizeDp = 22,
+                sizeDp = 25,
                 tintColor = Color.WHITE,
-                strokeDp = 1.9f
+                strokeDp = 2.0f
             )
         )
         floatingMiniWindow?.syncRecordingState(rec)
@@ -1380,31 +1480,62 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
         }
     }
 
+    private fun ensureFloatingMiniWindowVisibleForOcrGuide() {
+        if (Settings.canDrawOverlays(this) && !isFloatingOverlayActive) {
+            floatingMiniWindow?.setThemeMode(isDarkMode)
+            floatingMiniWindow?.setPrivacySecure(isPrivacyScreenEnabled)
+            floatingMiniWindow?.show()
+            isFloatingOverlayActive = floatingMiniWindow?.isShowing == true
+            updatePipCircleVisual()
+        }
+        Toast.makeText(
+            this,
+            "OCR siap! Buka Zoom & nyalakan Caption (CC), lalu ketuk 'Bidik' di kotak mengambang.",
+            Toast.LENGTH_LONG
+        ).show()
+    }
+
     private fun triggerDirectClickPicker() {
         if (!Settings.canDrawOverlays(this)) {
             requestOverlayPermission()
             return
         }
         if (TranscriptRepository.isOcrProjectionActive) {
+            if (!isInMultiWindowMode) {
+                ensureFloatingMiniWindowVisibleForOcrGuide()
+                return
+            }
             val pickIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
                 action = ScreenCaptureOcrService.ACTION_OPEN_PICKER
             }
             startOcrServiceCompat(pickIntent)
             return
         }
-        pendingProjectionAction = ScreenCaptureOcrService.ACTION_OPEN_PICKER
+        pendingProjectionAction = if (isInMultiWindowMode) {
+            ScreenCaptureOcrService.ACTION_OPEN_PICKER
+        } else {
+            ""
+        }
         requestMediaProjection()
     }
 
     private fun triggerAutoSnapBottom() {
         if (TranscriptRepository.isOcrProjectionActive) {
+            if (!isInMultiWindowMode) {
+                ensureFloatingMiniWindowVisibleForOcrGuide()
+                return
+            }
             val snapIntent = Intent(this, ScreenCaptureOcrService::class.java).apply {
                 action = ScreenCaptureOcrService.ACTION_AUTO_SNAP_BOTTOM
             }
             startOcrServiceCompat(snapIntent)
             return
         }
-        pendingProjectionAction = ScreenCaptureOcrService.ACTION_AUTO_SNAP_BOTTOM
+        pendingProjectionAction = if (isInMultiWindowMode) {
+            ScreenCaptureOcrService.ACTION_AUTO_SNAP_BOTTOM
+        } else {
+            ""
+        }
         requestMediaProjection()
     }
 
@@ -1436,9 +1567,14 @@ class MainActivity : AppCompatActivity(), TranscriptRepository.Listener {
                 action = ScreenCaptureOcrService.ACTION_START_PROJECTION
                 putExtra(ScreenCaptureOcrService.EXTRA_RESULT_CODE, resultCode)
                 putExtra(ScreenCaptureOcrService.EXTRA_RESULT_DATA, data)
-                putExtra(ScreenCaptureOcrService.EXTRA_POST_ACTION, pendingProjectionAction)
+                if (pendingProjectionAction.isNotEmpty()) {
+                    putExtra(ScreenCaptureOcrService.EXTRA_POST_ACTION, pendingProjectionAction)
+                }
             }
             startOcrServiceCompat(svc)
+            if (pendingProjectionAction.isEmpty()) {
+                ensureFloatingMiniWindowVisibleForOcrGuide()
+            }
         } else if ((requestCode == REQ_EXPORT_MD || requestCode == REQ_EXPORT_TXT) && resultCode == Activity.RESULT_OK) {
             val uri = data?.data ?: return
             val isMd = requestCode == REQ_EXPORT_MD

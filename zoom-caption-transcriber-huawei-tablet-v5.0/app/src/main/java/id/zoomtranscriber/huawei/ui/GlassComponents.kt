@@ -121,7 +121,9 @@ object GlassComponents {
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
-            setPadding(context.dp(12), context.dp(8), context.dp(12), context.dp(8))
+            minimumWidth = context.dp(58)
+            minimumHeight = context.dp(54)
+            setPadding(context.dp(10), context.dp(9), context.dp(10), context.dp(9))
             background = LiquidGlassDrawable.withRipple(context, null, isDark, isPill = true)
             setOnClickListener { onClick() }
         }
@@ -131,21 +133,26 @@ object GlassComponents {
                 GlassIcons.create(
                     context = context,
                     type = iconType,
-                    sizeDp = 19,
+                    sizeDp = 22,
                     tintColor = LiquidGlassTokens.textPrimary(isDark),
-                    strokeDp = 1.65f
+                    strokeDp = 1.75f
                 )
             )
-            layoutParams = LinearLayout.LayoutParams(context.dp(19), context.dp(19))
+            layoutParams = LinearLayout.LayoutParams(context.dp(22), context.dp(22))
         }
 
         val textView = TextView(context).apply {
             text = label
-            textSize = 10.5f
+            textSize = 11.5f
             setTextColor(LiquidGlassTokens.textSecondary(isDark))
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
-            setPadding(0, context.dp(3), 0, 0)
+            gravity = Gravity.CENTER
+            setPadding(0, context.dp(4), 0, 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
         }
 
         item.addView(iconView)

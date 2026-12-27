@@ -92,6 +92,18 @@ object TranscriptRepository {
         private set
 
     @Volatile
+    var isMainActivityForeground: Boolean = false
+        private set
+
+    @Volatile
+    var isMainActivityMultiWindow: Boolean = false
+        private set
+
+    @Volatile
+    var mainActivityWindowRect: CaptureRect? = null
+        private set
+
+    @Volatile
     private var lastZoomVisibleMonoMs: Long = 0L
 
     @Volatile
@@ -252,6 +264,28 @@ object TranscriptRepository {
             isBridgeRunning = running
             notifyEngineStatusChanged()
         }
+    }
+
+    fun setMainActivityVisibility(
+        foreground: Boolean,
+        multiWindow: Boolean,
+        windowRect: CaptureRect?
+    ) {
+        isMainActivityForeground = foreground
+        isMainActivityMultiWindow = multiWindow
+        mainActivityWindowRect = if (foreground) windowRect else null
+    }
+
+    /**
+     * Mencegah OCR membaca tampilan Zoom Transcriber sendiri (self-OCR feedback loop).
+     * - Layar penuh (HP): selalu jeda OCR saat `MainActivity` berada di depan.
+     * - Split-screen (tablet/HP): hanya lewati jika kotak `targetRect` bertumpuk >= 35% dengan jendela aplikasi ini.
+     */
+    fun shouldSkipSelfOcr(targetRect: CaptureRect): Boolean {
+        if (!isMainActivityForeground) return false
+        if (!isMainActivityMultiWindow) return true
+        val selfRect = mainActivityWindowRect ?: return false
+        return CaptionImageMath.isRectOverlapping(targetRect, selfRect, minOverlapRatio = 0.35)
     }
 
     private fun notifyEngineStatusChanged() {

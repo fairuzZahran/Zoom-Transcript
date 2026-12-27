@@ -392,15 +392,125 @@ object CaptionParser {
         return cost[lhsLen]
     }
 
+    private val SELF_TIMESTAMP_ECHO_REGEX = Regex("\\b\\d{1,2}:\\d{2}\\b.*\\b(?:PE|Pembicara)\\b", RegexOption.IGNORE_CASE)
+    private val ZERO_O_SOUP_REGEX = Regex("^[O0Il1|\\s]+$")
+    private val ARTIFACT_CHARS = charArrayOf('|', '\\', '~', '^', '_', '[', ']', '{', '}')
+
     fun isSelfUiNoise(text: String): Boolean {
-        return "Zoom Caption Transcriber" in text ||
+        if ("Zoom Caption Transcriber" in text ||
             "Zoom Transcriber" in text ||
             "Bidik Langsung" in text ||
             "Bidik 1x Sentuh" in text ||
             "Transcriber Live" in text ||
             "Menunggu teks caption Zoom" in text ||
             "Auto-Caption Siap" in text ||
-            "Zoom Live · TWS Siap" in text
+            "Zoom Live · TWS Siap" in text ||
+            "Siap Mencatat Rapat Zoom" in text ||
+            "Aktifkan Auto-Caption" in text ||
+            "Atur Sumber Auto-Caption" in text ||
+            "Siap Rekam · Ketuk Play" in text
+        ) return true
+
+        // Deteksi pantulan daftar transkrip sendiri ("Pembicara ... 12:11 ... PE ... Pembicara")
+        val lower = text.lowercase(Locale.ROOT)
+        val firstPembicara = lower.indexOf("pembicara")
+        if (firstPembicara >= 0 && lower.indexOf("pembicara", firstPembicara + 9) >= 0) {
+            return true
+        }
+        if (SELF_TIMESTAMP_ECHO_REGEX.containsMatchIn(text)) {
+            return true
+        }
+        return false
+    }
+
+    /**
+     * Menyaring artefak halusinasi OCR (mis. `"PemUIcara ZIO TPE PreLDLaLa I"`, `"i2:|| |L PE"`, `"O0 O0"`,
+     * `"rieLULALA I"`) tanpa pernah membuang kalimat Indonesia/Inggris normal, angka, akronim (`API`, `TWS`),
+     * atau nama merek camelCase standar (`YouTube`, `WhatsApp`, `iOS`).
+     */
+    fun isGarbledOcrNoise(text: String): Boolean {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) return true
+        if (ZERO_O_SOUP_REGEX.matches(trimmed)) return true
+
+        val nonSpace = trimmed.filter { !it.isWhitespace() }
+        if (nonSpace.isEmpty()) return true
+        val artifactCount = nonSpace.count { it in ARTIFACT_CHARS }
+        if (artifactCount >= 2 && artifactCount.toDouble() / nonSpace.length >= 0.12) {
+            return true
+        }
+
+        val words = trimmed.split(MULTI_SPACE_REGEX).filter { it.isNotEmpty() }
+        if (words.isEmpty()) return true
+
+        var garbledWords = 0
+        var severeGarbledWords = 0
+        for (rawWord in words) {
+            val w = rawWord.trim('.', ',', '?', '!', ':', ';', '"', '\'', '(', ')')
+            if (w.isEmpty()) continue
+
+            // Token dengan simbol pipa/artefak internal seperti "i2:||", "|L", "I2|P"
+            if (w.any { it in ARTIFACT_CHARS }) {
+                garbledWords++
+                continue
+            }
+
+            // Campuran huruf dan angka aneh pada token pendek non-model/non-tanggal (mis. "O0", "l2", "I2")
+            val hasLetter = w.any { it.isLetter() }
+            val hasDigit = w.any { it.isDigit() }
+            if (hasLetter && hasDigit && w.length <= 4 && ZERO_O_SOUP_REGEX.matches(w)) {
+                garbledWords++
+                continue
+            }
+
+            if (w.length >= 4 && w.all { it.isLetter() }) {
+                val allUpper = w.all { it.isUpperCase() }
+                val allLower = w.all { it.isLowerCase() }
+                if (!allUpper && !allLower) {
+                    var transitionsAfterFirst = 0
+                    var upperRunAfterLower = 0
+                    var currentUpperRun = 0
+                    var seenLower = w[0].isLowerCase()
+                    for (idx in 1 until w.length) {
+                        val prevUpper = w[idx - 1].isUpperCase()
+                        val curUpper = w[idx].isUpperCase()
+                        if (idx >= 2 && prevUpper != curUpper) {
+                            transitionsAfterFirst++
+                        }
+                        if (curUpper) {
+                            if (seenLower) {
+                                currentUpperRun++
+                                if (currentUpperRun > upperRunAfterLower) {
+                                    upperRunAfterLower = currentUpperRun
+                                }
+                            }
+                        } else {
+                            seenLower = true
+                            currentUpperRun = 0
+                        }
+                    }
+                    // Kata rusak berat seperti "PreLDLaLa", "rieLULALA", "PemUIcara", "lziOL"
+                    if (transitionsAfterFirst >= 3 || upperRunAfterLower >= 2) {
+                        // Kecualikan merek pendek seperti "iOS", "eSIM", "mRNA" (panjang <= 4 & mulai 1 huruf kecil)
+                        val isShortLowerPrefixAcronym = w.length <= 4 && w[0].isLowerCase() && w.drop(1).all { it.isUpperCase() }
+                        if (!isShortLowerPrefixAcronym) {
+                            garbledWords++
+                            severeGarbledWords++
+                        }
+                    } else if (transitionsAfterFirst >= 2) {
+                        // CamelCase seperti "PempIcara" / "relulLala" (hitung sebagai sinyal lemah saja)
+                        garbledWords++
+                    }
+                }
+            }
+        }
+
+        if (severeGarbledWords >= 2) return true
+        if (severeGarbledWords >= 1 && words.size <= 3) return true
+        if (words.size <= 8 && garbledWords >= 2 && garbledWords.toDouble() / words.size >= 0.50) {
+            return true
+        }
+        return false
     }
 
     private fun isValidSpeakerCandidate(
@@ -609,7 +719,7 @@ object CaptionParser {
 
             var fullText = cleanOcrLineText(textLines.joinToString(" ") { it.text })
             if (fullText.length < 2) continue
-            if (isSelfUiNoise(fullText)) continue
+            if (isSelfUiNoise(fullText) || isGarbledOcrNoise(fullText)) continue
 
             // Cek pola "Nama: Kalimat" hanya jika pembicara belum terdeteksi dari header
             if (speaker == "Pembicara") {
@@ -633,7 +743,7 @@ object CaptionParser {
                 }
             }
 
-            if (fullText.length >= 2 && !isSelfUiNoise(fullText)) {
+            if (fullText.length >= 2 && !isSelfUiNoise(fullText) && !isGarbledOcrNoise(fullText)) {
                 items.add(
                     ParsedCaption(
                         speaker = speaker,

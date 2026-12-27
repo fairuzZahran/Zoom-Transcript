@@ -90,4 +90,36 @@ class CaptionParserTest {
         assertEquals("Pembicara", parsed[1].speaker)
         assertEquals("DI pertemuan ini kita bahas roadmap.", parsed[1].text)
     }
+
+    @Test
+    fun rejectsSelfEchoAndGarbledOcrArtifactsPreservesRealSpeech() {
+        val junkSamples = listOf(
+            "PemUIcara ZIO TPE Penlcara PreLDLaLa I",
+            "PempiCara lziOL PE",
+            "PempIcara i2:|| |L PE relulLala",
+            "rieLULALA I",
+            "Pembicara 12:11 1 PE Pembicara 12:11 PE",
+            "Pembicara PE Pembicara PE Pembicara 12:11 LPE Per",
+            "I2|P PempIcara I2:|| |L PE Pemolcar",
+            "O0 O0",
+            "Siap Mencatat Rapat Zoom",
+            "Aktifkan Auto-Caption"
+        )
+        for (sample in junkSamples) {
+            val parsed = CaptionParser.parseOcrLinesToItems(listOf(OcrLine(y = 10, h = 24, text = sample)))
+            assertTrue("Expected OCR noise rejected: $sample", parsed.isEmpty())
+        }
+
+        val validSamples = listOf(
+            "Halo semuanya selamat pagi",
+            "Halo",
+            "Kita pakai YouTube dan WhatsApp di iOS 26 hari ini.",
+            "Target Q4 2026 naik 25% untuk API REST dan TWS.",
+            "Dr. Budi Santoso: Terima kasih atas presentasinya."
+        )
+        for (sample in validSamples) {
+            val parsed = CaptionParser.parseOcrLinesToItems(listOf(OcrLine(y = 10, h = 24, text = sample)))
+            assertEquals("Expected valid caption preserved: $sample", 1, parsed.size)
+        }
+    }
 }

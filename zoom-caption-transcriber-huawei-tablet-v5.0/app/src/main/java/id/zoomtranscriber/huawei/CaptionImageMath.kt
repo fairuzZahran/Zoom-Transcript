@@ -320,4 +320,27 @@ object CaptionImageMath {
         val scaledH = max(40, (safeH * scale).toInt()).coerceAtMost(MAX_OCR_SCALED_HEIGHT)
         return scaledW to scaledH
     }
+
+    /**
+     * Mengecek apakah `target` bertumpuk dengan `other` melebihi `minOverlapRatio` dari luas `target`.
+     * Dipakai untuk mencegah self-OCR pada mode split-screen (HP & tablet).
+     */
+    fun isRectOverlapping(
+        target: CaptureRect,
+        other: CaptureRect,
+        minOverlapRatio: Double = 0.35
+    ): Boolean {
+        if (target.w <= 0 || target.h <= 0 || other.w <= 0 || other.h <= 0) return false
+        val interLeft = max(target.x, other.x)
+        val interTop = max(target.y, other.y)
+        val interRight = min(target.x + target.w, other.x + other.w)
+        val interBottom = min(target.y + target.h, other.y + other.h)
+        val interW = interRight - interLeft
+        val interH = interBottom - interTop
+        if (interW <= 0 || interH <= 0) return false
+        val interArea = interW.toLong() * interH.toLong()
+        val targetArea = target.w.toLong() * target.h.toLong()
+        if (targetArea <= 0L) return false
+        return (interArea.toDouble() / targetArea.toDouble()) >= minOverlapRatio
+    }
 }
