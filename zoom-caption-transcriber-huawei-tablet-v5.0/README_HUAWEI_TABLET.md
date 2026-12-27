@@ -1,46 +1,63 @@
-# 🎙️ Zoom Caption Transcriber v5.0 — Edisi Native Tablet Huawei (Android / HarmonyOS)
+# Zoom Caption Transcriber v5.1 — Android & Huawei Tablet Edition
 
-Proyek ini adalah hasil port penuh (*1:1 Native Port*) dari **Zoom Caption Transcriber v5.0 Desktop & Extension** menjadi aplikasi **Native Android / HarmonyOS (`.apk`)** yang dirancang khusus untuk **Tablet Huawei (MatePad Series)** tanpa ketergantungan pada Google Mobile Services (GMS).
-
----
-
-## ✨ Fitur Utama Versi Tablet Huawei
-
-1. **🎯 Bidik Langsung 1x Sentuh (`FloatingTargetPickerOverlay.kt`)**
-   - Sama seperti versi Desktop v5.0: cukup ketuk tombol **🎯 Bidik Langsung Tempat Caption**, lalu **sentuh 1x** tepat pada teks caption Zoom di layar tablet (atau tarik manual dengan jari / Huawei M-Pencil).
-   - Algoritma `autoSnapCaptionBox` otomatis mendeteksi ke-4 sisi batas kotak caption agar nama pembicara dan kalimat utuh tidak terpotong.
-2. **⚡ 3-Engine Hybrid Penangkap Caption Real-Time**
-   - **Engine 1 — Direct UI Reader (`ZoomCaptionAccessibilityService.kt`)**: Menyadap langsung teks dari komponen UI aplikasi Zoom Android (`us.zoom.videomeetings`) melalui layanan aksesibilitas HarmonyOS/EMUI. **0% beban OCR, super hemat baterai, dan 100% presisi**.
-   - **Engine 2 — In-Memory Screen Capture + Filter Hitam-Putih 2.2x + On-Device OCR (`ScreenCaptureOcrService.kt` & `CaptionImagePreprocessor.kt`)**: Menangkap potongan layar setiap 0,35 detik di RAM, menghapus warna latar gelap/maroon dan avatar menjadi teks hitam tajam di atas latar putih murni, lalu memindainya secara offline di perangkat.
-   - **Engine 3 — Local Browser Bridge (`127.0.0.1:18765/sync`)**: Menerima sinkronisasi langsung dari folder `ekstensi-zoom-web-tablet/` jika Anda membuka Zoom Web melalui Kiwi Browser / Lemur Browser di tablet Huawei.
-3. **📌 Jendela Mini Mengambang (*Always on Top* — `FloatingMiniWindow.kt`)**
-   - Menampilkan transkrip yang sedang berjalan secara mengambang tepat di atas layar Zoom penuh, bisa digeser ke sudut mana pun di layar tablet.
-4. **🗂️ Studio Dual-Pane Landscape + Database SQLite (`HistoryDatabase.kt` & `MainActivity.kt`)**
-   - **Sidebar Kiri**: Riwayat sesi meeting tersimpan otomatis di `caption_history.db`, lengkap dengan pencarian lintas sesi, buat sesi baru, ubah judul, dan hapus sesi.
-   - **Kolom Kanan**: Pratinjau ketajaman hitam-putih live, pencarian kata di sesi aktif, filter per pembicara, ubah nama pembicara massal, ketuk item untuk salin ke Clipboard, serta ekspor ke **Markdown (`.MD`)** lengkap dengan tabel ringkasan partisipan maupun **Teks (`.TXT`)**.
+Aplikasi **Native Android / HarmonyOS (`.apk`)** dengan desain **iOS 26 Crystal Liquid Glass (Mode Terang & Gelap)** untuk menangkap, menyimpan, dan mengekspor transkrip **Closed Caption / Live Transcript** dari **Zoom Android** (`us.zoom.videomeetings`) serta **Android Live Caption** secara real-time — **100% kompatibel dengan TWS / earphone Bluetooth** dan berjalan **offline tanpa layanan Google Mobile Services (GMS)**.
 
 ---
 
-## 🚀 Cara Mencetak File `.APK` & Menginstal di Tablet Huawei
+## Fitur Utama v5.1
 
-Anda memiliki **2 cara mudah** untuk menghasilkan file `.apk` siap instal dari kode sumber ini:
-
-### Cara A: Kompilasi Cloud Otomatis via GitHub Actions (Tanpa Instal Software Apa Pun di PC)
-1. Buat repositori baru (boleh *Private* atau *Public*) di akun GitHub Anda.
-2. Unggah seluruh isi folder proyek ini ke repositori tersebut.
-3. Buka tab **Actions** di repositori GitHub Anda, lalu klik workflow **Build Huawei Tablet APK**.
-4. Dalam ±2 menit, unduh file **`ZoomCaptionTranscriber-HuaweiTablet-v5.0-APK`** pada bagian *Artifacts*, ekstrak, lalu kirim file `.apk`-nya ke tablet Huawei Anda dan ketuk untuk menginstal.
-
-### Cara B: Kompilasi Lokal di PC (Windows / Android Studio)
-1. Jika Anda memiliki Gradle atau Android Studio di PC, klik 2x file **`KOMPILASI_APK_WINDOWS.bat`** (atau buka folder ini di Android Studio lalu pilih **Build > Build Bundle(s) / APK(s) > Build APK(s)**).
-2. File **`ZoomCaptionTranscriber-Huawei-v5.0.apk`** akan langsung terbentuk dan siap dikirim ke tablet Huawei melalui Huawei Share, kabel data, atau Telegram/WhatsApp.
+1. **100% Kompatibel dengan TWS / Earphone Bluetooth**
+   - Menangkap teks **Live Captions (CC)** langsung dari UI atau layar (bukan merekam speaker lewat mikrofon), sehingga transkripsi tetap berjalan lancar saat Anda mengikuti rapat dengan TWS.
+2. **Antarmuka iOS 26 Crystal Liquid Glass (Light + Dark)**
+   - **HP Android Portrait**: Kanvas editorial lapang bebas kartu bertumpuk (hanya baris live terbaru yang disorot dengan aksen Emerald), tombol lensa kaca bulat di atas (**Riwayat**, **Tema Terang/Gelap**, **Jendela Mengambang PiP**), **Dynamic Pill** interaktif, serta **Floating Bottom Glass Pill Dock** (`Cari`, `Salin`, `Bagikan`, `Ekspor`) + tombol bulat **Play/Pause**.
+   - **Tablet Huawei MatePad / Landscape (≥ 760dp)**: Panel **Riwayat** kaca melayang terpisah di sisi kiri + kanvas transkrip editorial luas di kanan + *Dynamic Island* di atas.
+   - Otomatis memakai native dialog blur di Android 12+ dan *Optical Frost* 60/120fps di Android 8–11 / Huawei HarmonyOS / Battery Saver.
+3. **3-Engine Hybrid Penangkap Caption Real-Time**
+   - **Engine 1 — Auto-Caption Reader (`ZoomCaptionAccessibilityService.kt` + `AccessibilityCaptionFilter.kt`)**: Membaca otomatis subtitle Zoom Android & Android Live Caption (`com.google.android.as`) di background `HandlerThread` (debouncing 180 ms, mendukung **Split-Screen / Multi-Window**). **0% beban OCR, super hemat baterai**.
+   - **Engine 2 — Cadangan OCR Layar On-Demand (`ScreenCaptureOcrService.kt` + `CaptionImageMath.kt`)**: Tersedia di dalam *Capture Control Sheet* (**Dynamic Pill → Cadangan OCR — Bidik 1x Sentuh** atau **Auto-Snap Caption Bawah**) untuk subtitle video/gambar. Dilengkapi *frame-diffing* grid 4×4 rapat, pemrosesan kontras adaptif, batas upscale anti-OOM (`2048×1024`), dan tombol **Hentikan** di notifikasi.
+   - **Engine 3 — Opt-In Local Browser Bridge (`LocalBridgeHttpServer.kt` + `HttpBridgeProtocol.kt`)**: Nonaktif secara default; dapat dinyalakan dari **Dynamic Pill** untuk sinkronisasi Zoom Web di `127.0.0.1:18765/sync` dengan validasi `Host`, `Origin` (`*.zoom.us` / ekstensi), `Content-Type: application/json`, Bearer token terotasi per sesi, dan proteksi Slowloris.
+4. **Deteksi Pembicara & Pemotongan Percakapan Cerdas (`CaptionParser.kt` & `TranscriptTurnEngine.kt`)**
+   - Mengenali nama & gelar Indonesia/Zoom (`Dr.`, `Prof.`, `S.Kom.`, `(Host)`, `(You)`) tanpa salah memotong jam (`10:30`), URL (`https://`), penanda wacana (`Catatan:`), maupun akronim 2 huruf (`AI`, `PT`, `WA`, `UI`).
+   - **Anti-spam caption diam**, **sliding-window stitching** (kata awal monolog panjang tidak hilang saat kotak caption Zoom ter-scroll), jendela potong adaptif (**8 detik** setelah tanda akhir kalimat `. ? !` / **25 detik** kalimat mengalir), dan prioritas lintas-engine (`Zoom Web Sync > Auto Caption > Live OCR`).
+5. **Jendela Mini Mengambang & Pembidik Crystal HUD**
+   - [`FloatingMiniWindow.kt`](app/src/main/java/id/zoomtranscriber/huawei/FloatingMiniWindow.kt): Mode ganda **Kartu Ekspansi ↔ Kapsul Ringkas**, tombol **Bidik**, **Play/Pause**, **Perkecil**, **Tutup**, animasi *edge-snap*, dan bebas digeser melintasi seluruh layar (termasuk Split-Screen MatePad) tanpa memburamkan layar Zoom di belakangnya.
+   - [`FloatingTargetPickerOverlay.kt`](app/src/main/java/id/zoomtranscriber/huawei/FloatingTargetPickerOverlay.kt): Area seleksi jernih dengan 4 siku sudut neon emerald, grid bantu saat drag, banner kaca sadar poni/cutout, dan tombol kapsul merah **`Batal`**.
+6. **Keamanan & Privasi Rapat**
+   - `android:allowBackup="false"` + `data_extraction_rules.xml` (database transkrip tidak ikut terunggah ke cloud/ADB backup).
+   - Scoping `AccessibilityService` khusus Zoom & Android Live Caption (tidak membaca browser, chat lain, maupun kolom `isPassword`/`isEditable`).
+   - Opsi **Mode Privasi Layar (`FLAG_SECURE`)** di menu **Ekspor** (melindungi layar utama, dialog, dan mini-window dari screenshot/Recents), salin per-baris via **tekan lama (long-press)** dengan penanda clipboard sensitif, dan sanitasi ekspor **Markdown (`.MD`)**.
 
 ---
 
-## 📱 Panduan Penggunaan di Tablet Huawei (MatePad)
+## Cara Kompilasi `.APK`
 
-1. **Instal & Buka Aplikasi**: Buka **Zoom Transcriber v5.0** di tablet Huawei Anda (disarankan posisi *Landscape* atau mode *Split-Screen / Multi-Window* berdampingan dengan Zoom).
-2. **Aktifkan Mode Penangkap Pilihan Anda**:
-   - **Mode Tanpa OCR (Paling Hemat Baterai)**: Ketuk tombol **⚙️ Izin Aksesibilitas (Tanpa OCR)**, lalu aktifkan **Zoom Caption Transcriber** pada menu Aksesibilitas tablet Huawei.
-   - **Mode Bidik Visual OCR + Jendela Mengambang**: Centang **📌 Jendela Mengambang**, lalu ketuk **🎯 Bidik Langsung Tempat Caption (Sentuh 1x)** dan sentuh 1x pada kotak subtitle di aplikasi Zoom.
-3. **Ekspor Kapan Saja**: Setelah rapat selesai, ketuk **📝 Simpan Markdown (.MD)** atau **📄 Simpan Teks (.TXT)** untuk menyimpan laporan transkrip langsung ke memori tablet Huawei Anda.
+### Cara A: Kompilasi Otomatis via GitHub Actions (Tanpa Android Studio)
+1. Buka tab **Actions** pada repositori GitHub ini, lalu pilih workflow **Build Android & Huawei Tablet APK** (`.github/workflows/build.yml`).
+2. Workflow menjalankan seluruh **Unit/Stress/Security Tests** (`testDebugUnitTest`), **Android Lint** (`lintDebug`), lalu membangun APK Release ARM + R8.
+3. Unduh artifact **`ZoomCaptionTranscriber-Release-APK`**, ekstrak, lalu instal file `.apk` di HP Android atau Tablet Huawei Anda.
+
+### Cara B: Kompilasi Lokal di PC
+1. Pastikan JDK 17+ dan Android SDK (API 34) tersedia.
+2. Di Windows, jalankan **`KOMPILASI_APK_WINDOWS.bat`**, atau lewat terminal:
+   ```bash
+   gradle testDebugUnitTest lintDebug assembleRelease --no-daemon
+   ```
+3. File APK tersedia di `app/build/outputs/apk/release/`. (Untuk signing produksi permanen, setel variabel lingkungan `ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, dan `ANDROID_KEY_PASSWORD`.)
+
+---
+
+## Panduan Penggunaan & Pengaturan Perangkat
+
+1. **Aktifkan Sumber Auto-Caption (Direkomendasikan & Hemat Baterai)**
+   - Ketuk **Dynamic Pill** di bagian atas layar (atau tombol **`Atur Sumber Auto-Caption`**) → pilih **`Auto-Caption Zoom & Live Caption`**.
+   - **Pengguna Android 13–17 / Infinix / Tecno XOS (APK Sideload)**: Jika sakelar Aksesibilitas terkunci *"Setelan terbatas"*, ketuk **`Buka Info Aplikasi (Setelan Terbatas)`** di dalam sheet Dynamic Pill → ketuk ikon **⋮** di pojok kanan atas → pilih **Izinkan setelan terbatas**, lalu kembali aktifkan Aksesibilitas.
+   - **Pengguna Huawei HarmonyOS / XOS**: Disarankan menonaktifkan pembatasan baterai latar belakang (*Pengaturan → Baterai → Peluncuran Aplikasi → Kelola secara manual*) agar layanan Aksesibilitas tidak dihentikan sistem saat rapat panjang.
+2. **Mulai Merekam Rapat Zoom**
+   - Aktifkan **Live Captions (CC)** di aplikasi Zoom (atau **Live Caption** Android).
+   - Ketuk tombol bulat **Play** di pojok kanan bawah aplikasi Transcriber untuk mulai merekam (berubah menjadi hijau **Pause** saat aktif).
+3. **Jendela Mengambang & Cadangan OCR (Opsional)**
+   - Ketuk tombol bulat **PiP (Jendela Mengambang)** di header atas untuk menampilkan caption live di atas Zoom.
+   - Untuk subtitle video/gambar yang tidak terbaca Aksesibilitas, ketuk **Dynamic Pill → `Cadangan OCR — Bidik 1x Sentuh`** (atau ketuk ikon bidik pada Jendela Mengambang), lalu sentuh 1x pada teks subtitle atau ketuk **`Batal`**.
+4. **Cari, Salin, Bagikan & Ekspor**
+   - Gunakan *Floating Bottom Dock*: **`Cari`** (termasuk filter pembicara), **`Salin`**, **`Bagikan`**, atau **`Ekspor`** → **`Simpan Markdown (.MD)`**, **`Simpan Teks Polos (.TXT)`**, **`Ubah Nama Pembicara Massal`**, atau **`Mode Privasi Layar (FLAG_SECURE)`**.
+   - Tekan lama (*long-press*) pada satu baris transkrip untuk menyalin baris tersebut saja.

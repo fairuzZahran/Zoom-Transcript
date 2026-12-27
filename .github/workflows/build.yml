@@ -1,13 +1,23 @@
-name: Build Huawei Tablet APK
+name: Build Android & Huawei Tablet APK
 
 on:
   push:
     branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
   workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-apk-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build-apk:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Source Code
         uses: actions/checkout@v4
@@ -19,20 +29,18 @@ jobs:
           distribution: 'temurin'
 
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v3
+        uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.4'
 
-      - name: Auto-Fix & Compile APK
+      - name: Run Unit Tests, Android Lint & Build Release APK
         run: |
           cd zoom-caption-transcriber-huawei-tablet-v5.0
-          python3 -c 'import pathlib; p = pathlib.Path("app/src/main/java/id/zoomtranscriber/huawei/MainActivity.kt"); p.write_text(p.read_text().replace("\n---\n", "\\n---\\n").replace("\n\")", "\\n\")"))'
-          gradle assembleDebug assembleRelease --no-daemon
+          gradle testDebugUnitTest lintDebug assembleRelease --no-daemon
 
-      - name: Upload Huawei Tablet APK
+      - name: Upload Release APK
         uses: actions/upload-artifact@v4
         with:
-          name: ZoomCaptionTranscriber-Huawei-APK
-          path: |
-            zoom-caption-transcriber-huawei-tablet-v5.0/app/build/outputs/apk/release/*.apk
-            zoom-caption-transcriber-huawei-tablet-v5.0/app/build/outputs/apk/debug/*.apk
+          name: ZoomCaptionTranscriber-Release-APK
+          path: zoom-caption-transcriber-huawei-tablet-v5.0/app/build/outputs/apk/release/*.apk
+          if-no-files-found: error

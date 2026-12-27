@@ -3,10 +3,11 @@ package id.zoomtranscriber.huawei
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import org.json.JSONObject
-import java.text.SimpleDateFormat
-import java.util.Date
+import java.time.LocalDateTime
+import java.time.format.DateTimeFormatter
 import java.util.Locale
 
 data class SessionRecord(
@@ -36,15 +37,41 @@ data class CaptureRect(
 )
 
 /**
- * Port 1:1 dari class `HistoryDatabase` pada `app_desktop.py`.
- * Menyimpan seluruh sesi meeting, item caption, dan koordinat kotak caption di SQLite lokal tablet.
+ * Penyimpanan SQLite lokal untuk seluruh sesi meeting, item caption, dan koordinat kotak OCR.
+ * - Thread-safe dengan WAL mode (`enableWriteAheadLogging`) agar baca/pencarian tidak memblokir penulisan.
+ * - Foreign keys aktif, terindeks pada `session_id`, transaksi batch (`runInTransaction`),
+ *   dan sanitasi wildcard `LIKE ... ESCAPE '\'` untuk mencegah crash `SQLiteException`.
  */
 class HistoryDatabase(context: Context) :
-    SQLiteOpenHelper(context.applicationContext, "caption_history.db", null, 1) {
+    SQLiteOpenHelper(context.applicationContext, "caption_history.db", null, DATABASE_VERSION) {
+
+    companion object {
+        private const val DATABASE_VERSION = 2
+        private const val MAX_SEARCH_QUERY_LEN = 128
+        private val DATE_FMT: DateTimeFormatter =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+
+        fun escapeLikeQuery(raw: String): String {
+            return raw.trim()
+                .take(MAX_SEARCH_QUERY_LEN)
+                .lowercase(Locale.ROOT)
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_")
+        }
+    }
 
     private val lock = Any()
-    private val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
-    private val titleFmt = SimpleDateFormat("dd MMM yyyy, HH:mm", Locale.getDefault())
+
+    private fun nowFormatted(): String = LocalDateTime.now().format(DATE_FMT)
+    private fun titleTimeFormatted(): String =
+        LocalDateTime.now().format(DateTimeFormatter.ofPattern("dd MMM yyyy, HH:mm", Locale.getDefault()))
+
+    override fun onConfigure(db: SQLiteDatabase) {
+        super.onConfigure(db)
+        db.setForeignKeyConstraintsEnabled(true)
+        db.enableWriteAheadLogging()
+    }
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -73,6 +100,12 @@ class HistoryDatabase(context: Context) :
         )
         db.execSQL(
             """
+            CREATE INDEX IF NOT EXISTS idx_caption_items_session_id
+            ON caption_items(session_id)
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
@@ -81,7 +114,30 @@ class HistoryDatabase(context: Context) :
         )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        if (oldVersion < 2) {
+            db.execSQL(
+                """
+                CREATE INDEX IF NOT EXISTS idx_caption_items_session_id
+                ON caption_items(session_id)
+                """.trimIndent()
+            )
+        }
+    }
+
+    fun <T> runInTransaction(block: () -> T): T {
+        synchronized(lock) {
+            val db = writableDatabase
+            db.beginTransactionNonExclusive()
+            try {
+                val res = block()
+                db.setTransactionSuccessful()
+                return res
+            } finally {
+                db.endTransaction()
+            }
+        }
+    }
 
     fun saveCaptureRect(rect: CaptureRect) {
         synchronized(lock) {
@@ -125,11 +181,11 @@ class HistoryDatabase(context: Context) :
 
     fun createSession(customTitle: String? = null): Long {
         synchronized(lock) {
-            val nowStr = dateFmt.format(Date())
+            val nowStr = nowFormatted()
             val title = if (customTitle.isNullOrBlank()) {
-                "Sesi Meeting — ${titleFmt.format(Date())}"
+                "Sesi Meeting — ${titleTimeFormatted()}"
             } else {
-                customTitle.trim()
+                customTitle.trim().take(120)
             }
             val cv = ContentValues().apply {
                 put("title", title)
@@ -142,9 +198,9 @@ class HistoryDatabase(context: Context) :
 
     fun renameSession(sessionId: Long, newTitle: String) {
         synchronized(lock) {
-            val nowStr = dateFmt.format(Date())
+            val nowStr = nowFormatted()
             val cv = ContentValues().apply {
-                put("title", newTitle.trim())
+                put("title", newTitle.trim().take(120))
                 put("updated_at", nowStr)
             }
             writableDatabase.update("sessions", cv, "id = ?", arrayOf(sessionId.toString()))
@@ -153,62 +209,78 @@ class HistoryDatabase(context: Context) :
 
     fun deleteSession(sessionId: Long) {
         synchronized(lock) {
-            writableDatabase.delete("caption_items", "session_id = ?", arrayOf(sessionId.toString()))
-            writableDatabase.delete("sessions", "id = ?", arrayOf(sessionId.toString()))
+            runInTransaction {
+                writableDatabase.delete("caption_items", "session_id = ?", arrayOf(sessionId.toString()))
+                writableDatabase.delete("sessions", "id = ?", arrayOf(sessionId.toString()))
+            }
         }
     }
 
     fun clearSessionItems(sessionId: Long) {
         synchronized(lock) {
-            val nowStr = dateFmt.format(Date())
-            writableDatabase.delete("caption_items", "session_id = ?", arrayOf(sessionId.toString()))
-            val cv = ContentValues().apply { put("updated_at", nowStr) }
-            writableDatabase.update("sessions", cv, "id = ?", arrayOf(sessionId.toString()))
+            val nowStr = nowFormatted()
+            runInTransaction {
+                writableDatabase.delete("caption_items", "session_id = ?", arrayOf(sessionId.toString()))
+                val cv = ContentValues().apply { put("updated_at", nowStr) }
+                writableDatabase.update("sessions", cv, "id = ?", arrayOf(sessionId.toString()))
+            }
         }
     }
 
     fun listSessions(searchQuery: String = ""): List<SessionRecord> {
         synchronized(lock) {
-            val q = searchQuery.trim().lowercase(Locale.getDefault())
-            val sql = if (q.isNotEmpty()) {
+            val escaped = escapeLikeQuery(searchQuery)
+            val wordSumExpr =
+                "COALESCE(SUM(CASE WHEN c.text IS NULL OR TRIM(c.text) = '' THEN 0 " +
+                    "ELSE LENGTH(TRIM(c.text)) - LENGTH(REPLACE(TRIM(c.text), ' ', '')) + 1 END), 0)"
+
+            val sql = if (escaped.isNotEmpty()) {
                 """
                 SELECT s.id, s.title, s.created_at, s.updated_at,
                        COUNT(c.id) AS item_count,
-                       COALESCE(GROUP_CONCAT(c.text, ' '), '') AS all_text
+                       $wordSumExpr AS word_count
                 FROM sessions s
                 LEFT JOIN caption_items c ON c.session_id = s.id
+                WHERE LOWER(s.title) LIKE ? ESCAPE '\'
+                   OR EXISTS (
+                       SELECT 1 FROM caption_items ci
+                       WHERE ci.session_id = s.id
+                         AND (LOWER(ci.text) LIKE ? ESCAPE '\' OR LOWER(ci.speaker) LIKE ? ESCAPE '\')
+                   )
                 GROUP BY s.id
-                HAVING LOWER(s.title) LIKE ? OR LOWER(all_text) LIKE ?
                 ORDER BY s.id DESC
                 """.trimIndent()
             } else {
                 """
                 SELECT s.id, s.title, s.created_at, s.updated_at,
                        COUNT(c.id) AS item_count,
-                       COALESCE(GROUP_CONCAT(c.text, ' '), '') AS all_text
+                       $wordSumExpr AS word_count
                 FROM sessions s
                 LEFT JOIN caption_items c ON c.session_id = s.id
                 GROUP BY s.id
                 ORDER BY s.id DESC
                 """.trimIndent()
             }
-            val args = if (q.isNotEmpty()) arrayOf("%$q%", "%$q%") else emptyArray()
+
+            val args = if (escaped.isNotEmpty()) arrayOf("%$escaped%", "%$escaped%", "%$escaped%") else emptyArray()
             val list = mutableListOf<SessionRecord>()
-            readableDatabase.rawQuery(sql, args).use { cur ->
-                while (cur.moveToNext()) {
-                    val allTxt = cur.getString(5) ?: ""
-                    val words = if (allTxt.isBlank()) 0 else allTxt.trim().split(Regex("\\s+")).size
-                    list.add(
-                        SessionRecord(
-                            id = cur.getLong(0),
-                            title = cur.getString(1),
-                            createdAt = cur.getString(2),
-                            updatedAt = cur.getString(3),
-                            itemCount = cur.getInt(4),
-                            wordCount = words
+            try {
+                readableDatabase.rawQuery(sql, args).use { cur ->
+                    while (cur.moveToNext()) {
+                        list.add(
+                            SessionRecord(
+                                id = cur.getLong(0),
+                                title = cur.getString(1),
+                                createdAt = cur.getString(2),
+                                updatedAt = cur.getString(3),
+                                itemCount = cur.getInt(4),
+                                wordCount = cur.getInt(5)
+                            )
                         )
-                    )
+                    }
                 }
+            } catch (_: SQLiteException) {
+                return emptyList()
             }
             return list
         }
@@ -247,7 +319,7 @@ class HistoryDatabase(context: Context) :
     fun addItem(sessionId: Long, speaker: String, initials: String, text: String, timestamp: String): Long {
         synchronized(lock) {
             val nowTs = System.currentTimeMillis() / 1000.0
-            val nowStr = dateFmt.format(Date())
+            val nowStr = nowFormatted()
             val cv = ContentValues().apply {
                 put("session_id", sessionId)
                 put("speaker", speaker)
@@ -265,13 +337,11 @@ class HistoryDatabase(context: Context) :
 
     fun updateItem(itemId: Long, sessionId: Long, speaker: String, initials: String, newText: String) {
         synchronized(lock) {
-            val nowTs = System.currentTimeMillis() / 1000.0
-            val nowStr = dateFmt.format(Date())
+            val nowStr = nowFormatted()
             val cv = ContentValues().apply {
                 put("speaker", speaker)
                 put("initials", initials)
                 put("text", newText)
-                put("created_at", nowTs)
             }
             writableDatabase.update("caption_items", cv, "id = ?", arrayOf(itemId.toString()))
             val sesCv = ContentValues().apply { put("updated_at", nowStr) }
@@ -281,19 +351,21 @@ class HistoryDatabase(context: Context) :
 
     fun renameSpeakerInSession(sessionId: Long, oldSpeaker: String, newSpeaker: String, newInitials: String) {
         synchronized(lock) {
-            val nowStr = dateFmt.format(Date())
-            val cv = ContentValues().apply {
-                put("speaker", newSpeaker)
-                put("initials", newInitials)
+            val nowStr = nowFormatted()
+            runInTransaction {
+                val cv = ContentValues().apply {
+                    put("speaker", newSpeaker.take(80))
+                    put("initials", newInitials.take(4))
+                }
+                writableDatabase.update(
+                    "caption_items",
+                    cv,
+                    "session_id = ? AND speaker = ?",
+                    arrayOf(sessionId.toString(), oldSpeaker)
+                )
+                val sesCv = ContentValues().apply { put("updated_at", nowStr) }
+                writableDatabase.update("sessions", sesCv, "id = ?", arrayOf(sessionId.toString()))
             }
-            writableDatabase.update(
-                "caption_items",
-                cv,
-                "session_id = ? AND speaker = ?",
-                arrayOf(sessionId.toString(), oldSpeaker)
-            )
-            val sesCv = ContentValues().apply { put("updated_at", nowStr) }
-            writableDatabase.update("sessions", sesCv, "id = ?", arrayOf(sessionId.toString()))
         }
     }
 }

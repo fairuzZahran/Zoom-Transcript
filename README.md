@@ -1,0 +1,14 @@
+# Zoom Caption Transcriber v5.1 — Android & Huawei Tablet
+
+Aplikasi **Android Native (Kotlin)** untuk mencatat transkrip **Closed Caption / Live Transcript** rapat Zoom secara real-time di **HP Android (termasuk XOS)** maupun **Tablet Huawei MatePad (HarmonyOS / EMUI)** — berjalan **offline tanpa layanan GMS** dan **100% kompatibel dengan TWS / earphone Bluetooth**.
+
+## Struktur Proyek
+* [`zoom-caption-transcriber-huawei-tablet-v5.0/`](zoom-caption-transcriber-huawei-tablet-v5.0/) — Proyek Android Gradle utama (v5.1 **Crystal Liquid Glass UI**, *Auto-First* Auto-Caption, *sliding-window turn-cutting*, hardening keamanan, 43+ automated unit/stress/security tests, dan panduan lengkap di [`README_HUAWEI_TABLET.md`](zoom-caption-transcriber-huawei-tablet-v5.0/README_HUAWEI_TABLET.md)).
+* [`.github/workflows/build.yml`](.github/workflows/build.yml) — Pipeline CI GitHub Actions (menjalankan `testDebugUnitTest`, `lintDebug`, dan menghasilkan artifact APK Release `ZoomCaptionTranscriber-Release-APK`).
+
+## Ringkasan Peningkatan v5.1
+* **Antarmuka iOS 26 Crystal Liquid Glass (Mode Terang & Gelap)**: Kanvas editorial lapang bebas kotak bertumpuk (hanya baris live terbaru yang disorot kaca), **Dynamic Pill** interaktif, tombol lensa kaca bulat, **Floating Bottom Glass Pill Dock**, tombol **Play/Pause** melayang, serta panel **Riwayat** kaca mengambang di Tablet Landscape.
+* **Auto-First 3-Lapis + Cadangan OCR Bidik**: Engine 1 (`ZoomCaptionAccessibilityService`) otomatis membaca subtitle Zoom (`us.zoom.videomeetings`) & Android Live Caption (`com.google.android.as`) di background `HandlerThread` tanpa membidik manual. Cadangan **Bidik 1x Sentuh OCR** & **Auto-Snap** tetap tersedia di dalam *Capture Control Sheet* (ketuk Dynamic Pill) dengan *frame-diffing* 4×4 rapat dan batas memori anti-OOM.
+* **Deteksi Pembicara & Pemotongan Percakapan Cerdas**: Mendukung gelar Indonesia & label Zoom (`Dr.`, `Prof.`, `S.Kom.`, `(Host)`, `(You)`), proteksi jam/URL/akronim 2 huruf (`10:30`, `https://`, `AI`, `PT`, `WA`), anti-spam duplikat caption diam, penyambungan *sliding-window* monolog panjang, serta prioritas lintas-engine (`Zoom Web Sync > Auto Caption > Live OCR`).
+* **Keamanan & Privasi Diperketat**: Scoping paket ketat di `accessibility_service_config.xml` (nol scraping browser/password), opt-in perekaman & opt-in **Local Browser Bridge** (`127.0.0.1:18765` dengan Bearer token terotasi, validasi `Host`/`Origin`/`Content-Type`, anti-Slowloris), `allowBackup="false"` + `data_extraction_rules.xml`, opsi **`FLAG_SECURE`** (melindungi Activity, Dialog, & Mini-Window), clipboard `IS_SENSITIVE`, serta sanitasi penuh ekspor Markdown (`.MD`).
+* **APK Ramping & Siap Android 8–17 / HarmonyOS**: Filter ABI ARM (`arm64-v8a`, `armeabi-v7a`) + R8 minification & resource shrinking, FGS on-demand (`START_NOT_STICKY` + `onTimeout`), pintasan *"Izinkan Setelan Terbatas"* Android 13–17, *IME insets*, dan *Predictive Back*.
