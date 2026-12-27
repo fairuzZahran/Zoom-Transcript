@@ -4,15 +4,20 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Pusat sinkronisasi real-time antara ke-3 Engine (Accessibility UIA, Screen Capture OCR, Browser Bridge)
- * dengan SQLite Database dan UI (MainActivity + Floating Overlay Window).
- * Seluruh mutasi daftar item dan sesi dilindungi lock agar aman diakses lintas thread.
+ * dengan SQLite Database (`HistoryDatabase`), mesin pemotong percakapan (`TranscriptTurnEngine`),
+ * dan UI (`MainActivity` + `FloatingMiniWindow`).
+ * - Lock-free read cache (`itemsSnapshotCache`) agar UI thread tidak pernah terblokir penulisan SQLite.
+ * - Default `isRecording = false` sampai pengguna membuka aplikasi/memulai sesi (mencegah sadap 24/7).
+ * - Tidak pernah mengirim event ke UI / Floating Mini-Window saat status sedang dijeda.
  */
 object TranscriptRepository {
 
@@ -29,15 +34,30 @@ object TranscriptRepository {
         fun onEngineStatusChanged() {}
     }
 
-    private const val EVOLVING_UTTERANCE_WINDOW_SECONDS = 45.0
-
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val timeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.getDefault())
+    private val timeFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("HH:mm:ss", Locale.ROOT)
     private val listeners = CopyOnWriteArraySet<Listener>()
     private val stateLock = Any()
 
-    lateinit var db: HistoryDatabase
+    private val turnEngine = TranscriptTurnEngine(
+        clockSec = { SystemClock.elapsedRealtime() / 1000.0 }
+    )
+
+    private var db: HistoryDatabase? = null
+
+    /** Flag aman in-process pengganti `EXTRA_TRIGGER_PICKER` Intent extra (cegah spoofing antar-aplikasi). */
+    val pendingInternalPickerRequest = AtomicBoolean(false)
+
+    /** Token Bearer per-sesi untuk Local Browser Bridge (`127.0.0.1:18765`), dirotasi tiap kali Bridge dinyalakan. */
+    @Volatile
+    var bridgeAuthToken: String = HttpBridgeProtocol.generateSessionToken()
         private set
+
+    fun rotateBridgeAuthToken(): String {
+        val fresh = HttpBridgeProtocol.generateSessionToken()
+        bridgeAuthToken = fresh
+        return fresh
+    }
 
     @Volatile
     var currentSessionId: Long = 1L
@@ -47,11 +67,16 @@ object TranscriptRepository {
     var currentSessionTitle: String = "Sesi Meeting"
         private set
 
+    /** Memerlukan opt-in eksplisit pengguna (diaktifkan dari UI aplikasi / tombol Play). */
     @Volatile
-    var isRecording: Boolean = true
+    var isRecording: Boolean = false
 
     @Volatile
     var captureRect: CaptureRect = CaptureRect(240, 820, 1100, 210)
+        private set
+
+    @Volatile
+    var isCaptureRectUserLocked: Boolean = false
         private set
 
     @Volatile
@@ -66,12 +91,17 @@ object TranscriptRepository {
     var isBridgeRunning: Boolean = false
         private set
 
-    private var internalItems: MutableList<CaptionItem> = mutableListOf()
+    @Volatile
+    private var lastZoomVisibleMonoMs: Long = 0L
+
+    @Volatile
+    private var itemsSnapshotCache: List<CaptionItem> = emptyList()
 
     fun init(context: Context) {
         synchronized(stateLock) {
-            if (!::db.isInitialized) {
-                db = HistoryDatabase(context)
+            if (db == null) {
+                val database = HistoryDatabase(context.applicationContext)
+                db = database
                 val dm = context.resources.displayMetrics
                 val sw = dm.widthPixels
                 val sh = dm.heightPixels
@@ -81,21 +111,25 @@ object TranscriptRepository {
                     w = (sw * 0.64).toInt(),
                     h = (sh * 0.17).toInt()
                 )
-                captureRect = db.getCaptureRect(defaultRect)
+                captureRect = database.getCaptureRect(defaultRect)
 
-                val sessions = db.listSessions()
+                val sessions = database.listSessions()
                 if (sessions.isNotEmpty() && sessions.first().itemCount == 0) {
                     currentSessionId = sessions.first().id
                     currentSessionTitle = sessions.first().title
                 } else {
-                    currentSessionId = db.createSession()
-                    val updated = db.listSessions()
+                    currentSessionId = database.createSession()
+                    val updated = database.listSessions()
                     currentSessionTitle = updated.firstOrNull()?.title ?: "Sesi Meeting"
                 }
-                internalItems = db.getSessionItems(currentSessionId)
+                val loaded = database.getSessionItems(currentSessionId)
+                turnEngine.loadItems(loaded)
+                itemsSnapshotCache = turnEngine.snapshot()
             }
         }
     }
+
+    fun isInitialized(): Boolean = db != null
 
     fun addListener(l: Listener) {
         listeners.add(l)
@@ -105,74 +139,98 @@ object TranscriptRepository {
         listeners.remove(l)
     }
 
-    fun getItemsSnapshot(): List<CaptionItem> {
-        synchronized(stateLock) {
-            return internalItems.map { it.copy() }
-        }
-    }
+    fun hasListeners(): Boolean = listeners.isNotEmpty()
 
-    fun hasItems(): Boolean {
-        synchronized(stateLock) {
-            return internalItems.isNotEmpty()
-        }
+    fun getItemsSnapshot(): List<CaptionItem> = itemsSnapshotCache
+
+    fun hasItems(): Boolean = itemsSnapshotCache.isNotEmpty()
+
+    fun listSessions(searchQuery: String = ""): List<SessionRecord> {
+        val database = db ?: return emptyList()
+        return database.listSessions(searchQuery)
     }
 
     fun switchSession(sessionId: Long, title: String) {
         synchronized(stateLock) {
-            if (!::db.isInitialized) return
+            val database = db ?: return
             currentSessionId = sessionId
             currentSessionTitle = title
-            internalItems = db.getSessionItems(sessionId)
+            val loaded = database.getSessionItems(sessionId)
+            turnEngine.loadItems(loaded)
+            itemsSnapshotCache = turnEngine.snapshot()
         }
     }
 
     fun createAndSelectSession(title: String): Long {
         synchronized(stateLock) {
-            val newId = db.createSession(title)
+            val database = db ?: return currentSessionId
+            val newId = database.createSession(title)
             currentSessionId = newId
-            currentSessionTitle = title
-            internalItems = mutableListOf()
+            currentSessionTitle = title.trim().take(120)
+            turnEngine.clear()
+            itemsSnapshotCache = emptyList()
             return newId
         }
     }
 
     fun renameCurrentSession(newTitle: String) {
         synchronized(stateLock) {
-            currentSessionTitle = newTitle
-            db.renameSession(currentSessionId, newTitle)
+            val database = db ?: return
+            val clean = newTitle.trim().take(120)
+            currentSessionTitle = clean
+            database.renameSession(currentSessionId, clean)
         }
     }
 
     fun deleteCurrentSession(): Pair<Long, String> {
         synchronized(stateLock) {
-            db.deleteSession(currentSessionId)
-            val rem = db.listSessions()
+            val database = db ?: return (currentSessionId to currentSessionTitle)
+            database.deleteSession(currentSessionId)
+            val rem = database.listSessions()
             if (rem.isNotEmpty()) {
                 currentSessionId = rem.first().id
                 currentSessionTitle = rem.first().title
             } else {
-                currentSessionId = db.createSession()
-                val fresh = db.listSessions()
+                currentSessionId = database.createSession()
+                val fresh = database.listSessions()
                 currentSessionTitle = fresh.firstOrNull()?.title ?: "Sesi Meeting"
             }
-            internalItems = db.getSessionItems(currentSessionId)
+            val loaded = database.getSessionItems(currentSessionId)
+            turnEngine.loadItems(loaded)
+            itemsSnapshotCache = turnEngine.snapshot()
             return currentSessionId to currentSessionTitle
         }
     }
 
     fun clearCurrentSession() {
         synchronized(stateLock) {
-            db.clearSessionItems(currentSessionId)
-            internalItems.clear()
+            val database = db ?: return
+            database.clearSessionItems(currentSessionId)
+            turnEngine.clear()
+            itemsSnapshotCache = emptyList()
         }
     }
 
     fun renameSpeakerInCurrentSession(oldSpeaker: String, newSpeaker: String) {
         synchronized(stateLock) {
-            val newInit = CaptionParser.getInitials(newSpeaker)
-            db.renameSpeakerInSession(currentSessionId, oldSpeaker, newSpeaker, newInit)
-            internalItems = db.getSessionItems(currentSessionId)
+            val database = db ?: return
+            val clean = newSpeaker.trim().take(80)
+            val newInit = CaptionParser.getInitials(clean)
+            database.renameSpeakerInSession(currentSessionId, oldSpeaker, clean, newInit)
+            val loaded = database.getSessionItems(currentSessionId)
+            turnEngine.loadItems(loaded)
+            itemsSnapshotCache = turnEngine.snapshot()
         }
+    }
+
+    fun markZoomWindowVisible() {
+        lastZoomVisibleMonoMs = SystemClock.elapsedRealtime()
+    }
+
+    fun isZoomRecentlyVisible(windowMs: Long = 10_000L): Boolean {
+        val last = lastZoomVisibleMonoMs
+        if (last <= 0L) return false
+        return (SystemClock.elapsedRealtime() - last) <= windowMs
     }
 
     fun setAccessibilityActive(active: Boolean) {
@@ -202,12 +260,13 @@ object TranscriptRepository {
         }
     }
 
-    fun updateCaptureRect(rect: CaptureRect) {
+    fun updateCaptureRect(rect: CaptureRect, userLocked: Boolean = true) {
         synchronized(stateLock) {
             captureRect = rect
-            if (::db.isInitialized) {
-                db.saveCaptureRect(rect)
+            if (userLocked) {
+                isCaptureRectUserLocked = true
             }
+            db?.saveCaptureRect(rect)
         }
         mainHandler.post {
             listeners.forEach { it.onCaptureRectChanged(rect) }
@@ -215,98 +274,64 @@ object TranscriptRepository {
     }
 
     fun notifyProcessedBitmap(bmp: Bitmap) {
+        if (listeners.isEmpty()) {
+            if (!bmp.isRecycled) bmp.recycle()
+            return
+        }
         mainHandler.post {
+            if (listeners.isEmpty()) {
+                if (!bmp.isRecycled) bmp.recycle()
+                return@post
+            }
             listeners.forEach { it.onPreviewBitmapUpdated(bmp) }
         }
     }
 
     /**
-     * Port 1:1 dari `ingest_caption_items` pada `app_desktop.py`, ditingkatkan dengan:
-     * - Thread safety penuh & time-window 45 detik agar kalimat baru tidak menimpa kalimat lama.
-     * - Persistensi DB saat nama pembicara teridentifikasi walaupun teks belum berubah.
+     * Memasukkan batch caption baru melalui `TranscriptTurnEngine` & menyimpannya secara atomik di SQLite.
+     * Menolak mutasi maupun siaran UI apabila `isRecording == false` (cegah overlay spoofing).
      */
     fun ingestCaptionItems(detectedItems: List<ParsedCaption>, sourceLabel: String) {
-        if (detectedItems.isEmpty() || !::db.isInitialized) return
+        if (!isRecording || detectedItems.isEmpty()) return
+        val database = db ?: return
 
         val nowTime = LocalTime.now().format(timeFmt)
         val nowEpochSec = System.currentTimeMillis() / 1000.0
         var changed = false
+        var latestEventItem: CaptionItem? = null
 
         synchronized(stateLock) {
-            if (isRecording) {
-                for (det in detectedItems) {
-                    val spk = det.speaker.ifBlank { "Pembicara" }
-                    val init = det.initials.ifBlank { CaptionParser.getInitials(spk) }
-                    val txt = det.text.trim()
-                    if (txt.length < 2) continue
-
-                    // Cek 5 item terakhir dalam jendela waktu 45 detik apakah ini kelanjutan kalimat berjalan
-                    var matchedExisting: CaptionItem? = null
-                    val tail = internalItems.takeLast(5).asReversed()
-                    for (recent in tail) {
-                        val elapsedSec = nowEpochSec - recent.createdAt
-                        if (elapsedSec > EVOLVING_UTTERANCE_WINDOW_SECONDS) continue
-
-                        val sameSpk = (
-                            recent.speaker.equals(spk, ignoreCase = true) ||
-                                recent.speaker == "Pembicara" ||
-                                spk == "Pembicara"
-                            )
-                        if (sameSpk && CaptionParser.isSameEvolvingUtterance(recent.text, txt)) {
-                            matchedExisting = recent
-                            break
-                        }
-                    }
-
-                    if (matchedExisting != null) {
-                        var needsDbUpdate = false
-                        if (matchedExisting.speaker == "Pembicara" && spk != "Pembicara") {
-                            matchedExisting.speaker = spk
-                            matchedExisting.initials = init
-                            needsDbUpdate = true
-                        }
-                        if (matchedExisting.text != txt) {
-                            val existingNorm = CaptionParser.normalizeForMatch(matchedExisting.text)
-                            val newNorm = CaptionParser.normalizeForMatch(txt)
-                            // Hindari pemotongan (truncation) bila flicker OCR sementara lebih pendek dari teks lama
-                            val isShorterPrefixRegression =
-                                txt.length < matchedExisting.text.length && existingNorm.startsWith(newNorm)
-                            if (!isShorterPrefixRegression) {
-                                matchedExisting.text = txt
-                                needsDbUpdate = true
-                            }
-                        }
-                        if (needsDbUpdate) {
-                            matchedExisting.createdAt = nowEpochSec
-                            db.updateItem(
-                                matchedExisting.id,
-                                currentSessionId,
-                                matchedExisting.speaker,
-                                matchedExisting.initials,
-                                matchedExisting.text
-                            )
-                            changed = true
-                        }
-                    } else {
-                        val newId = db.addItem(currentSessionId, spk, init, txt, nowTime)
-                        internalItems.add(
-                            CaptionItem(
-                                id = newId,
-                                sessionId = currentSessionId,
-                                speaker = spk,
-                                initials = init,
-                                text = txt,
-                                timestamp = nowTime,
-                                createdAt = nowEpochSec
-                            )
+            if (!isRecording) return
+            val events = database.runInTransaction {
+                turnEngine.ingest(
+                    sessionId = currentSessionId,
+                    detectedItems = detectedItems,
+                    sourceLabel = sourceLabel,
+                    timestampStr = nowTime,
+                    wallEpochSec = nowEpochSec,
+                    onInsert = { spk, init, txt, ts ->
+                        database.addItem(currentSessionId, spk, init, txt, ts)
+                    },
+                    onUpdate = { updated ->
+                        database.updateItem(
+                            updated.id,
+                            currentSessionId,
+                            updated.speaker,
+                            updated.initials,
+                            updated.text
                         )
-                        changed = true
                     }
-                }
+                )
             }
+            if (events.isEmpty()) return
+            changed = events.any { it.action != TurnAction.IGNORED }
+            if (changed) {
+                itemsSnapshotCache = turnEngine.snapshot()
+            }
+            latestEventItem = events.lastOrNull()?.item
         }
 
-        val latest = detectedItems.last()
+        val latest = latestEventItem ?: return
         val finalChanged = changed
         mainHandler.post {
             listeners.forEach {
@@ -314,7 +339,7 @@ object TranscriptRepository {
                     previewSpeaker = latest.speaker,
                     previewText = latest.text,
                     sourceLabel = sourceLabel,
-                    timestamp = nowTime,
+                    timestamp = latest.timestamp,
                     itemsChanged = finalChanged
                 )
             }

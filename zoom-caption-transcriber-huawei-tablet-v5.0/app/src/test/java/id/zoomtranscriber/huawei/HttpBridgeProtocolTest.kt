@@ -56,15 +56,24 @@ class HttpBridgeProtocolTest {
     }
 
     @Test
-    fun buildJsonResponse_includesCorsPrivateNetworkAndAccurateContentLength() {
+    fun buildJsonResponse_enforcesStrictOriginCorsAndAccurateContentLength() {
         val body = """{"status":"ok","msg":"✓"}"""
-        val responseStr = String(
-            HttpBridgeProtocol.buildJsonResponse(200, "OK", body),
+        val allowedResp = String(
+            HttpBridgeProtocol.buildJsonResponse(200, "OK", body, allowedOrigin = "https://us05web.zoom.us"),
             StandardCharsets.UTF_8
         )
-        assertTrue(responseStr.startsWith("HTTP/1.1 200 OK\r\n"))
-        assertTrue(responseStr.contains("Access-Control-Allow-Private-Network: true\r\n"))
-        assertTrue(responseStr.contains("Content-Length: ${body.toByteArray(StandardCharsets.UTF_8).size}\r\n"))
-        assertTrue(responseStr.endsWith(body))
+        assertTrue(allowedResp.startsWith("HTTP/1.1 200 OK\r\n"))
+        assertTrue(allowedResp.contains("Access-Control-Allow-Origin: https://us05web.zoom.us\r\n"))
+        assertTrue(allowedResp.contains("Vary: Origin\r\n"))
+        assertTrue(!allowedResp.contains("Access-Control-Allow-Origin: *"))
+        assertTrue(!allowedResp.contains("Access-Control-Allow-Private-Network: true"))
+        assertTrue(allowedResp.contains("Content-Length: ${body.toByteArray(StandardCharsets.UTF_8).size}\r\n"))
+        assertTrue(allowedResp.endsWith(body))
+
+        val untrustedResp = String(
+            HttpBridgeProtocol.buildJsonResponse(403, "Forbidden", """{"error":"invalid_origin"}""", allowedOrigin = "https://evil.example"),
+            StandardCharsets.UTF_8
+        )
+        assertTrue(!untrustedResp.contains("Access-Control-Allow-Origin:"))
     }
 }

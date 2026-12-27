@@ -4,9 +4,12 @@ import android.app.Activity
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -21,39 +24,41 @@ import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.DisplayMetrics
 import android.view.WindowManager
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.TextRecognizer
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.ServerSocket
-import java.net.Socket
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.max
 import kotlin.math.min
 
 /**
- * ENGINE 2 & 3:
- * - Menangkap layar HP Android / Tablet Huawei secara berkala (350ms) pada background `HandlerThread`
- *   menggunakan `MediaProjection`.
- * - Kompatibel penuh dengan Android 14+ (API 34+): memakai tipe `dataSync` saat startup, mempromosikan ke
- *   `mediaProjection` hanya setelah izin diterima, mendaftarkan `MediaProjection.Callback`, serta memakai
- *   `virtualDisplay.resize()` + `setSurface()` (tanpa memanggil `createVirtualDisplay()` ulang).
- * - Bebas kebocoran & crash bitmap: salinan thumbnail terpisah, recycling aman, guard `ocrInFlight` anti-deadlock,
- *   callback ML Kit & penulisan SQLite di background executor, serta teardown sinkron di `ocrThread`.
- * - Menjalankan Local HTTP Server byte-accurate (UTF-8 aman, `reuseAddress = true`) di `127.0.0.1:18765`.
+ * ENGINE 2 & 3 (On-Demand Foreground Service):
+ * - Hanya dijalankan saat pengguna mengaktifkan **Cadangan OCR Layar** atau **Local Browser Bridge** (opt-in),
+ *   sehingga tidak menguras kuota FGS Android 15+ saat hanya memakai Auto-Caption (Engine 1).
+ * - Kompatibel penuh Android 8–17 / Huawei HarmonyOS: `START_NOT_STICKY`, `onTimeout()`, `try/catch`
+ *   pada `startForeground()`, `lazy` ML Kit `TextRecognizer`, `DiscardPolicy` executor anti-crash shutdown,
+ *   rescaling `captureRect` otomatis saat rotasi layar, dan jeda OCR otomatis saat layar mati / bukan Zoom.
  */
 class ScreenCaptureOcrService : Service() {
 
     companion object {
         const val ACTION_START_PROJECTION = "ACTION_START_PROJECTION"
+        const val ACTION_STOP_PROJECTION = "ACTION_STOP_PROJECTION"
         const val ACTION_OPEN_PICKER = "ACTION_OPEN_PICKER"
         const val ACTION_AUTO_SNAP_BOTTOM = "ACTION_AUTO_SNAP_BOTTOM"
         const val ACTION_SCAN_ONCE = "ACTION_SCAN_ONCE"
+        const val ACTION_START_BRIDGE = "ACTION_START_BRIDGE"
+        const val ACTION_STOP_BRIDGE = "ACTION_STOP_BRIDGE"
         const val ACTION_STOP = "ACTION_STOP"
+
         const val EXTRA_RESULT_CODE = "EXTRA_RESULT_CODE"
         const val EXTRA_RESULT_DATA = "EXTRA_RESULT_DATA"
         const val EXTRA_POST_ACTION = "EXTRA_POST_ACTION"
@@ -61,15 +66,23 @@ class ScreenCaptureOcrService : Service() {
         private const val NOTIF_CHANNEL_ID = "zoom_transcriber_huawei_channel"
         private const val NOTIF_ID = 5001
         private const val OCR_POLL_INTERVAL_MS = 350L
-        private const val BRIDGE_PORT = 18765
+        private const val OCR_FORCE_REFRESH_INTERVAL_MS = 2000L
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private lateinit var ocrThread: HandlerThread
     private lateinit var ocrHandler: Handler
-    private val ocrCallbackExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "OcrCallbackIngestThread").apply { isDaemon = true }
-    }
+
+    // DiscardPolicy mencegah uncaught RejectedExecutionException bila ML Kit selesai saat onDestroy()
+    private val ocrCallbackExecutor = ThreadPoolExecutor(
+        1,
+        1,
+        0L,
+        TimeUnit.MILLISECONDS,
+        LinkedBlockingQueue(),
+        { r -> Thread(r, "OcrCallbackIngestThread").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy()
+    )
 
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
@@ -78,18 +91,40 @@ class ScreenCaptureOcrService : Service() {
     private var captureHeight = 0
     private var captureDensity = 0
 
-    private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    // Lazy init: ML Kit hanya diinisialisasi saat OCR benar-benar dipakai
+    private var recognizer: TextRecognizer? = null
     private val ocrInFlight = AtomicBoolean(false)
     private val isDestroyed = AtomicBoolean(false)
+
     @Volatile
     private var isLoopRunning = false
+
     @Volatile
     private var isProjectionFgsActive = false
+
+    @Volatile
+    private var isCapturedContentVisible = true
+
+    @Volatile
+    private var isScreenInteractive = true
+
+    @Volatile
     private var lastCropFingerprint: Long? = null
 
-    private var bridgeServerSocket: ServerSocket? = null
-    private var bridgeExecutor: ExecutorService? = null
+    @Volatile
+    private var lastOcrSuccessMonoMs: Long = 0L
+
+    private var bridgeServer: LocalBridgeHttpServer? = null
     private var overlayPicker: FloatingTargetPickerOverlay? = null
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> isScreenInteractive = false
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> isScreenInteractive = true
+            }
+        }
+    }
 
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
@@ -99,8 +134,14 @@ class ScreenCaptureOcrService : Service() {
                 TranscriptRepository.setOcrProjectionActive(false)
                 isProjectionFgsActive = false
                 mainHandler.post {
+                    overlayPicker?.dismiss()
+                    overlayPicker = null
                     if (!isDestroyed.get()) {
-                        startForegroundCompat(withMediaProjection = false)
+                        if (bridgeServer?.isRunning() == true) {
+                            startForegroundCompat(withMediaProjection = false)
+                        } else {
+                            stopSelf()
+                        }
                     }
                 }
             }
@@ -114,13 +155,18 @@ class ScreenCaptureOcrService : Service() {
                 }
             }
         }
+
+        override fun onCapturedContentVisibilityChanged(isVisible: Boolean) {
+            isCapturedContentVisible = isVisible
+        }
     }
 
     private val pollRunnable = object : Runnable {
         override fun run() {
             if (!isLoopRunning || isDestroyed.get()) return
-            if (TranscriptRepository.isRecording) {
-                performSingleOcrTick(forceScan = false)
+            if (shouldRunOcrTick()) {
+                val forceRefresh = (SystemClock.elapsedRealtime() - lastOcrSuccessMonoMs) >= OCR_FORCE_REFRESH_INTERVAL_MS
+                performSingleOcrTick(forceScan = forceRefresh)
             }
             if (isLoopRunning && !isDestroyed.get()) {
                 ocrHandler.postDelayed(this, OCR_POLL_INTERVAL_MS)
@@ -132,15 +178,37 @@ class ScreenCaptureOcrService : Service() {
         super.onCreate()
         ocrThread = HandlerThread("OcrWorkerThread").apply { start() }
         ocrHandler = Handler(ocrThread.looper)
-        startForegroundCompat(withMediaProjection = false)
+
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        isScreenInteractive = pm?.isInteractive ?: true
+
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_SCREEN_ON)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(screenStateReceiver, screenFilter, RECEIVER_NOT_EXPORTED)
+        } else {
+            registerReceiver(screenStateReceiver, screenFilter)
+        }
+
+        if (!startForegroundCompat(withMediaProjection = false)) {
+            stopSelf()
+            return
+        }
         ocrHandler.post {
             TranscriptRepository.init(applicationContext)
         }
-        startBrowserBridgeServer()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        when (intent?.action) {
+        if (intent == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        when (intent.action) {
             ACTION_START_PROJECTION -> {
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val data: Intent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -151,16 +219,31 @@ class ScreenCaptureOcrService : Service() {
                 }
                 val postAction = intent.getStringExtra(EXTRA_POST_ACTION)
                 if (resultCode == Activity.RESULT_OK && data != null) {
-                    // Android 14+: wajib startForeground dengan MEDIA_PROJECTION sebelum getMediaProjection()
                     isProjectionFgsActive = true
-                    startForegroundCompat(withMediaProjection = true)
+                    if (!startForegroundCompat(withMediaProjection = true)) {
+                        isProjectionFgsActive = false
+                        stopSelf()
+                        return START_NOT_STICKY
+                    }
                     ocrHandler.post {
                         if (!isDestroyed.get()) {
                             setupMediaProjection(resultCode, data, postAction)
                         }
                     }
                 } else {
-                    startForegroundCompat(withMediaProjection = isProjectionFgsActive)
+                    stopIfIdle()
+                }
+            }
+            ACTION_STOP_PROJECTION -> {
+                ocrHandler.post {
+                    releaseCapturePipeline()
+                    TranscriptRepository.setOcrProjectionActive(false)
+                    isProjectionFgsActive = false
+                    mainHandler.post {
+                        overlayPicker?.dismiss()
+                        overlayPicker = null
+                        stopIfIdle()
+                    }
                 }
             }
             ACTION_OPEN_PICKER -> {
@@ -181,21 +264,40 @@ class ScreenCaptureOcrService : Service() {
                     if (!isDestroyed.get()) performSingleOcrTick(forceScan = true)
                 }
             }
+            ACTION_START_BRIDGE -> {
+                startForegroundCompat(withMediaProjection = isProjectionFgsActive)
+                startBrowserBridgeServer()
+            }
+            ACTION_STOP_BRIDGE -> {
+                bridgeServer?.stop()
+                bridgeServer = null
+                stopIfIdle()
+            }
             ACTION_STOP -> {
                 stopSelf()
             }
             else -> {
-                // Pastikan startForeground selalu dipanggil ketika MainActivity memanggil startForegroundService() ulang
-                startForegroundCompat(withMediaProjection = isProjectionFgsActive)
+                stopIfIdle()
             }
         }
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int) {
+        stopSelf()
+    }
+
+    private fun stopIfIdle() {
+        val bridgeActive = bridgeServer?.isRunning() == true
+        if (!isProjectionFgsActive && !bridgeActive) {
+            stopSelf()
+        } else {
+            startForegroundCompat(withMediaProjection = isProjectionFgsActive)
+        }
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        // Android 14+ mengirim onCapturedContentResize (mendukung single-app & full screen);
-        // untuk API < 34, tangani perubahan orientasi layar lewat in-place resize.
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE && !isDestroyed.get()) {
             ocrHandler.post {
                 if (!isDestroyed.get() && virtualDisplay != null) {
@@ -208,67 +310,99 @@ class ScreenCaptureOcrService : Service() {
         }
     }
 
-    private fun startForegroundCompat(withMediaProjection: Boolean) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val chan = NotificationChannel(
-                NOTIF_CHANNEL_ID,
-                "Zoom Caption Real-Time Scanner",
-                NotificationManager.IMPORTANCE_LOW
-            )
-            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.createNotificationChannel(chan)
+    private fun startForegroundCompat(withMediaProjection: Boolean): Boolean {
+        val chan = NotificationChannel(
+            NOTIF_CHANNEL_ID,
+            "Zoom Caption Real-Time Scanner",
+            NotificationManager.IMPORTANCE_LOW
+        )
+        val nm = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(chan)
+
+        val contentText = when {
+            withMediaProjection && bridgeServer?.isRunning() == true ->
+                "OCR Layar & Local Bridge (127.0.0.1:${LocalBridgeHttpServer.DEFAULT_PORT}) aktif"
+            withMediaProjection ->
+                "Cadangan OCR Layar aktif (in-memory 0.35d)"
+            else ->
+                "Local Browser Bridge (127.0.0.1:${LocalBridgeHttpServer.DEFAULT_PORT}) aktif"
         }
 
-        val contentText = if (withMediaProjection) {
-            "OCR Layar & Local Bridge aktif (0.35s in-memory)"
-        } else {
-            "Local Browser Bridge (127.0.0.1:$BRIDGE_PORT) siap menerima transkrip"
-        }
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
-        val notif = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            Notification.Builder(this, NOTIF_CHANNEL_ID)
-                .setContentTitle("Zoom Caption Transcriber v5.1 Aktif")
-                .setContentText(contentText)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .build()
-        } else {
-            @Suppress("DEPRECATION")
-            Notification.Builder(this)
-                .setContentTitle("Zoom Caption Transcriber v5.1 Aktif")
-                .setContentText(contentText)
-                .setSmallIcon(android.R.drawable.ic_btn_speak_now)
-                .build()
-        }
+        val stopIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, ScreenCaptureOcrService::class.java).apply { action = ACTION_STOP },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val fgsType = if (withMediaProjection) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        val stopAction = Notification.Action.Builder(
+            null,
+            "Hentikan",
+            stopIntent
+        ).build()
+
+        val notif = Notification.Builder(this, NOTIF_CHANNEL_ID)
+            .setContentTitle("Zoom Caption Transcriber v5.1")
+            .setContentText(contentText)
+            .setSmallIcon(R.drawable.ic_notif_caption)
+            .setContentIntent(openAppIntent)
+            .addAction(stopAction)
+            .setOngoing(true)
+            .build()
+
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val fgsType = if (withMediaProjection) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC or ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                }
+                startForeground(NOTIF_ID, notif, fgsType)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                startForeground(NOTIF_ID, notif)
             }
-            startForeground(NOTIF_ID, notif, fgsType)
-        } else {
-            startForeground(NOTIF_ID, notif)
+            true
+        } catch (_: Exception) {
+            false
         }
     }
 
     private fun getCurrentScreenMetrics(): Triple<Int, Int, Int> {
-        val dm = resources.displayMetrics
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-            val bounds = wm.currentWindowMetrics.bounds
+            val bounds = wm.maximumWindowMetrics.bounds
             Triple(
                 bounds.width().coerceAtLeast(1),
                 bounds.height().coerceAtLeast(1),
-                dm.densityDpi.coerceAtLeast(160)
+                resources.displayMetrics.densityDpi.coerceAtLeast(160)
             )
         } else {
+            val realDm = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(realDm)
             Triple(
-                dm.widthPixels.coerceAtLeast(1),
-                dm.heightPixels.coerceAtLeast(1),
-                dm.densityDpi.coerceAtLeast(160)
+                realDm.widthPixels.coerceAtLeast(1),
+                realDm.heightPixels.coerceAtLeast(1),
+                realDm.densityDpi.coerceAtLeast(160)
             )
         }
+    }
+
+    private fun ensureRecognizer(): TextRecognizer {
+        val existing = recognizer
+        if (existing != null) return existing
+        val created = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+        recognizer = created
+        return created
     }
 
     private fun setupMediaProjection(resultCode: Int, data: Intent, postAction: String?) {
@@ -285,20 +419,19 @@ class ScreenCaptureOcrService : Service() {
             isProjectionFgsActive = false
             TranscriptRepository.setOcrProjectionActive(false)
             mainHandler.post {
-                if (!isDestroyed.get()) {
-                    startForegroundCompat(withMediaProjection = false)
-                }
+                if (!isDestroyed.get()) stopIfIdle()
             }
             return
         }
 
         mediaProjection = projection
-        // Wajib di Android 14+ (API 34+) sebelum memanggil createVirtualDisplay
+        isCapturedContentVisible = true
         projection.registerCallback(projectionCallback, ocrHandler)
 
         val (sw, sh, density) = getCurrentScreenMetrics()
         createInitialVirtualDisplay(projection, sw, sh, density)
         lastCropFingerprint = null
+        lastOcrSuccessMonoMs = 0L
         TranscriptRepository.setOcrProjectionActive(true)
 
         if (!isLoopRunning) {
@@ -332,11 +465,13 @@ class ScreenCaptureOcrService : Service() {
     }
 
     /**
-     * Mengubah dimensi capture tanpa membuat VirtualDisplay baru (Android 14+ hanya mengizinkan
-     * satu kali createVirtualDisplay() per sesi MediaProjection).
+     * Mengubah dimensi capture tanpa memanggil `createVirtualDisplay()` ulang (syarat Android 14+),
+     * sekaligus menskalakan ulang `captureRect` secara proporsional agar tidak terjepit saat rotasi.
      */
     private fun resizeVirtualDisplayInPlace(sw: Int, sh: Int, density: Int) {
         val vd = virtualDisplay ?: return
+        val oldW = captureWidth
+        val oldH = captureHeight
         captureWidth = sw
         captureHeight = sh
         captureDensity = density
@@ -350,9 +485,22 @@ class ScreenCaptureOcrService : Service() {
         } catch (_: Exception) {
             newReader.close()
             imageReader = oldReader
+            captureWidth = oldW
+            captureHeight = oldH
             return
         }
         oldReader?.close()
+
+        if (oldW > 0 && oldH > 0 && (oldW != sw || oldH != sh)) {
+            val prev = TranscriptRepository.captureRect
+            val scaledRect = CaptureRect(
+                x = ((prev.x.toDouble() / oldW) * sw).toInt().coerceIn(0, max(0, sw - 120)),
+                y = ((prev.y.toDouble() / oldH) * sh).toInt().coerceIn(0, max(0, sh - 60)),
+                w = ((prev.w.toDouble() / oldW) * sw).toInt().coerceIn(min(120, sw), sw),
+                h = ((prev.h.toDouble() / oldH) * sh).toInt().coerceIn(min(60, sh), sh)
+            )
+            TranscriptRepository.updateCaptureRect(scaledRect, userLocked = TranscriptRepository.isCaptureRectUserLocked)
+        }
         lastCropFingerprint = null
     }
 
@@ -370,6 +518,12 @@ class ScreenCaptureOcrService : Service() {
         mediaProjection = null
     }
 
+    private fun shouldRunOcrTick(): Boolean {
+        if (!TranscriptRepository.isRecording) return false
+        if (!isScreenInteractive || !isCapturedContentVisible) return false
+        return true
+    }
+
     private fun grabFullScreenBitmap(): Bitmap? {
         if (isDestroyed.get()) return null
         val reader = imageReader ?: return null
@@ -379,6 +533,7 @@ class ScreenCaptureOcrService : Service() {
             null
         } ?: return null
 
+        var paddedBmp: Bitmap? = null
         return try {
             val width = image.width
             val height = image.height
@@ -387,21 +542,50 @@ class ScreenCaptureOcrService : Service() {
             val pixelStride = planes[0].pixelStride
             val rowStride = planes[0].rowStride
             val rowPadding = rowStride - pixelStride * width
+            val paddedWidth = width + rowPadding / pixelStride
+            val requiredBytes = paddedWidth * height * pixelStride
 
-            val paddedBmp = Bitmap.createBitmap(
-                width + rowPadding / pixelStride,
-                height,
-                Bitmap.Config.ARGB_8888
-            )
-            paddedBmp.copyPixelsFromBuffer(buffer)
-            if (rowPadding == 0) {
-                paddedBmp
+            if (buffer.remaining() >= requiredBytes) {
+                paddedBmp = Bitmap.createBitmap(paddedWidth, height, Bitmap.Config.ARGB_8888)
+                paddedBmp.copyPixelsFromBuffer(buffer)
+                if (rowPadding == 0) {
+                    val result = paddedBmp
+                    paddedBmp = null
+                    result
+                } else {
+                    val cropped = Bitmap.createBitmap(paddedBmp, 0, 0, width, height)
+                    paddedBmp.recycle()
+                    paddedBmp = null
+                    cropped
+                }
             } else {
-                val cropped = Bitmap.createBitmap(paddedBmp, 0, 0, width, height)
-                paddedBmp.recycle()
-                cropped
+                // Fallback baris-per-baris untuk GPU Kirin / MediaTek yang menghilangkan padding baris terakhir
+                val outBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+                val rowBytes = ByteArray(rowStride)
+                val pixels = IntArray(width)
+                buffer.rewind()
+                for (y in 0 until height) {
+                    val toRead = min(rowStride, buffer.remaining())
+                    if (toRead < width * pixelStride) break
+                    buffer.get(rowBytes, 0, toRead)
+                    var srcOff = 0
+                    for (x in 0 until width) {
+                        val r = rowBytes[srcOff].toInt() and 0xFF
+                        val g = rowBytes[srcOff + 1].toInt() and 0xFF
+                        val b = rowBytes[srcOff + 2].toInt() and 0xFF
+                        val a = rowBytes[srcOff + 3].toInt() and 0xFF
+                        pixels[x] = (a shl 24) or (r shl 16) or (g shl 8) or b
+                        srcOff += pixelStride
+                    }
+                    outBmp.setPixels(pixels, 0, width, 0, y, width, 1)
+                }
+                outBmp
             }
         } catch (_: Exception) {
+            paddedBmp?.let { if (!it.isRecycled) it.recycle() }
+            null
+        } catch (_: OutOfMemoryError) {
+            paddedBmp?.let { if (!it.isRecycled) it.recycle() }
             null
         } finally {
             image.close()
@@ -427,8 +611,6 @@ class ScreenCaptureOcrService : Service() {
                 val h = min(r.h.coerceAtLeast(20), fullBmp.height - y)
                 rawCrop = Bitmap.createBitmap(fullBmp, x, y, w, h)
             } finally {
-                // Jika captureRect mencakup seluruh layar pada bitmap immutable, createBitmap dapat
-                // mengembalikan instance fullBmp yang sama — jangan recycle jika masih dipakai rawCrop.
                 if (rawCrop !== fullBmp) {
                     fullBmp.recycle()
                 }
@@ -440,7 +622,6 @@ class ScreenCaptureOcrService : Service() {
                 crop.recycle()
                 return
             }
-            lastCropFingerprint = fingerprint
 
             processedBmp = try {
                 CaptionImagePreprocessor.preprocessCaptionBitmapForOcr(crop)
@@ -450,24 +631,29 @@ class ScreenCaptureOcrService : Service() {
 
             val bmpForOcr = processedBmp ?: return
 
-            // Buat salinan thumbnail terpisah yang DIJAMIN bukan instance bmpForOcr
-            val thumbW = min(340, bmpForOcr.width)
-            val thumbH = max(24, (bmpForOcr.height.toFloat() * thumbW / bmpForOcr.width.coerceAtLeast(1)).toInt())
-            val scaledThumb = Bitmap.createScaledBitmap(bmpForOcr, thumbW, thumbH, true)
-            val distinctThumb = if (scaledThumb === bmpForOcr) {
-                bmpForOcr.copy(Bitmap.Config.ARGB_8888, false)
-            } else {
-                scaledThumb
-            }
-            if (distinctThumb != null) {
-                TranscriptRepository.notifyProcessedBitmap(distinctThumb)
+            // Lewati alokasi thumbnail bila UI tidak sedang mendengar (hemat RAM/GC di background)
+            if (TranscriptRepository.hasListeners()) {
+                val thumbW = min(340, bmpForOcr.width)
+                val thumbH = max(24, (bmpForOcr.height.toFloat() * thumbW / bmpForOcr.width.coerceAtLeast(1)).toInt())
+                val scaledThumb = Bitmap.createScaledBitmap(bmpForOcr, thumbW, thumbH, true)
+                val distinctThumb = if (scaledThumb === bmpForOcr) {
+                    bmpForOcr.copy(Bitmap.Config.ARGB_8888, false)
+                } else {
+                    scaledThumb
+                }
+                if (distinctThumb != null) {
+                    TranscriptRepository.notifyProcessedBitmap(distinctThumb)
+                }
             }
 
             val inputImage = InputImage.fromBitmap(bmpForOcr, 0)
+            val rec = ensureRecognizer()
             handedOffToMlKit = true
-            recognizer.process(inputImage)
+            rec.process(inputImage)
                 .addOnSuccessListener(ocrCallbackExecutor) { visionText ->
                     if (isDestroyed.get()) return@addOnSuccessListener
+                    lastCropFingerprint = fingerprint
+                    lastOcrSuccessMonoMs = SystemClock.elapsedRealtime()
                     val ocrLines = mutableListOf<OcrLine>()
                     for (block in visionText.textBlocks) {
                         for (line in block.lines) {
@@ -478,7 +664,8 @@ class ScreenCaptureOcrService : Service() {
                                     OcrLine(
                                         y = box?.top ?: 0,
                                         h = (box?.height() ?: 24).coerceAtLeast(12),
-                                        text = txt
+                                        text = txt,
+                                        x = box?.left ?: 0
                                     )
                                 )
                             }
@@ -491,14 +678,19 @@ class ScreenCaptureOcrService : Service() {
                         }
                     }
                 }
-                .addOnCompleteListener(ocrCallbackExecutor) {
+                .addOnFailureListener(ocrCallbackExecutor) {
+                    lastCropFingerprint = null
+                }
+                .addOnCompleteListener(Runnable::run) {
                     if (!bmpForOcr.isRecycled) {
                         bmpForOcr.recycle()
                     }
                     ocrInFlight.set(false)
                 }
         } catch (_: Exception) {
-            // Tangkap pengecualian sinkron agar ocrInFlight tidak pernah macet permanen
+            // Tangkap pengecualian sinkron agar ocrInFlight tidak pernah macet
+        } catch (_: OutOfMemoryError) {
+            // Tangkap OOM bitmap agar layanan tetap stabil
         } finally {
             if (!handedOffToMlKit) {
                 processedBmp?.let { if (!it.isRecycled) it.recycle() }
@@ -524,9 +716,10 @@ class ScreenCaptureOcrService : Service() {
                 context = this,
                 screenSnapshot = screenBmp,
                 onRectLocked = { lockedRect ->
-                    TranscriptRepository.updateCaptureRect(lockedRect)
+                    // Simpan ke SQLite di background ocrHandler (bukan Main Thread!)
                     if (!isDestroyed.get()) {
                         ocrHandler.post {
+                            TranscriptRepository.updateCaptureRect(lockedRect, userLocked = true)
                             lastCropFingerprint = null
                             performSingleOcrTick(forceScan = true)
                         }
@@ -551,83 +744,34 @@ class ScreenCaptureOcrService : Service() {
             CaptionImagePreprocessor.autoSnapCaptionBox(
                 screenBmp,
                 (screenBmp.width * 0.45).toInt(),
-                (screenBmp.height * 0.86).toInt()
+                (screenBmp.height * 0.84).toInt()
             )
         } finally {
             screenBmp.recycle()
         }
-        TranscriptRepository.updateCaptureRect(snapped)
+        TranscriptRepository.updateCaptureRect(snapped, userLocked = true)
         lastCropFingerprint = null
         performSingleOcrTick(forceScan = true)
     }
 
-    /**
-     * Local HTTP Bridge (127.0.0.1:18765/sync & /health) dengan pembacaan byte UTF-8 akurat,
-     * `reuseAddress = true`, timeout socket, dan thread pool terbatas.
-     */
     private fun startBrowserBridgeServer() {
-        val pool = Executors.newFixedThreadPool(4)
-        bridgeExecutor = pool
-
-        val acceptThread = Thread({
-            try {
-                val server = ServerSocket().apply {
-                    reuseAddress = true
-                    bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), BRIDGE_PORT), 16)
-                }
-                bridgeServerSocket = server
-                TranscriptRepository.setBridgeRunning(true)
-                while (!server.isClosed && !isDestroyed.get()) {
-                    val client = server.accept()
-                    pool.execute { handleBridgeClient(client) }
-                }
-            } catch (_: Exception) {
-                // Normal saat socket ditutup di onDestroy()
-            } finally {
-                TranscriptRepository.setBridgeRunning(false)
+        if (bridgeServer?.isRunning() == true) return
+        val freshToken = TranscriptRepository.rotateBridgeAuthToken()
+        val server = LocalBridgeHttpServer(
+            requestedPort = LocalBridgeHttpServer.DEFAULT_PORT,
+            authToken = freshToken,
+            onSyncItems = { parsedList ->
+                TranscriptRepository.ingestCaptionItems(parsedList, "Zoom Web Sync")
+            },
+            onRunningChanged = { running ->
+                TranscriptRepository.setBridgeRunning(running)
             }
-        }, "ZoomBrowserBridge").apply { isDaemon = true }
-        acceptThread.start()
-    }
-
-    private fun handleBridgeClient(client: Socket) {
-        try {
-            client.soTimeout = 3000
-            val req = HttpBridgeProtocol.readRequest(client.getInputStream())
-            val responseBytes = when {
-                req == null -> HttpBridgeProtocol.buildJsonResponse(400, "Bad Request", "{\"error\":\"empty_request\"}")
-                req.method == "OPTIONS" -> HttpBridgeProtocol.buildJsonResponse(200, "OK", "{\"status\":\"ok\"}")
-                req.method == "GET" && req.path == "/health" ->
-                    HttpBridgeProtocol.buildJsonResponse(200, "OK", "{\"status\":\"ok\",\"version\":\"5.1\"}")
-                req.method == "POST" && req.path == "/sync" -> {
-                    val parsedList = HttpBridgeProtocol.parseSyncItems(req.body)
-                    if (parsedList.isNotEmpty()) {
-                        TranscriptRepository.ingestCaptionItems(parsedList, "Zoom Web Sync")
-                    }
-                    HttpBridgeProtocol.buildJsonResponse(
-                        200,
-                        "OK",
-                        "{\"status\":\"ok\",\"ingested\":${parsedList.size}}"
-                    )
-                }
-                else -> HttpBridgeProtocol.buildJsonResponse(404, "Not Found", "{\"error\":\"not_found\"}")
-            }
-            client.getOutputStream().write(responseBytes)
-            client.getOutputStream().flush()
-        } catch (_: IllegalArgumentException) {
-            try {
-                val err = HttpBridgeProtocol.buildJsonResponse(413, "Payload Too Large", "{\"error\":\"invalid_or_large_payload\"}")
-                client.getOutputStream().write(err)
-                client.getOutputStream().flush()
-            } catch (_: Exception) {}
-        } catch (_: Exception) {
-            try {
-                val err = HttpBridgeProtocol.buildJsonResponse(400, "Bad Request", "{\"error\":\"bad_request\"}")
-                client.getOutputStream().write(err)
-                client.getOutputStream().flush()
-            } catch (_: Exception) {}
-        } finally {
-            try { client.close() } catch (_: Exception) {}
+        )
+        if (server.start()) {
+            bridgeServer = server
+            startForegroundCompat(withMediaProjection = isProjectionFgsActive)
+        } else {
+            stopIfIdle()
         }
     }
 
@@ -636,26 +780,32 @@ class ScreenCaptureOcrService : Service() {
         isLoopRunning = false
         isProjectionFgsActive = false
         mainHandler.removeCallbacksAndMessages(null)
+        try { unregisterReceiver(screenStateReceiver) } catch (_: Exception) {}
         overlayPicker?.dismiss()
         overlayPicker = null
 
         TranscriptRepository.setOcrProjectionActive(false)
         TranscriptRepository.setBridgeRunning(false)
-        try { bridgeServerSocket?.close() } catch (_: Exception) {}
-        bridgeExecutor?.shutdownNow()
+        bridgeServer?.stop()
+        bridgeServer = null
 
         if (::ocrHandler.isInitialized) {
             ocrHandler.removeCallbacksAndMessages(null)
-            // Lepas VirtualDisplay, ImageReader, MediaProjection, dan ML Kit di thread yang sama (ocrThread)
             ocrHandler.post {
                 releaseCapturePipeline()
-                try { recognizer.close() } catch (_: Exception) {}
+                val rec = recognizer
+                recognizer = null
+                ocrCallbackExecutor.execute {
+                    try { rec?.close() } catch (_: Exception) {}
+                }
+                ocrCallbackExecutor.shutdown()
             }
+        } else {
+            ocrCallbackExecutor.shutdown()
         }
         if (::ocrThread.isInitialized) {
             ocrThread.quitSafely()
         }
-        ocrCallbackExecutor.shutdown()
         super.onDestroy()
     }
 
